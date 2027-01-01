@@ -1,0 +1,519 @@
+/// Diagonally implicit Runge-Kutta methods whose first stage is explicit (ESDIRK). Each other stage solves
+/// `M (Y - base) / (h gamma) = f(Y)` with Newton's method, and all of them share one factorisation, which
+/// also serves later steps while it is good enough. E. Hairer and G. Wanner, Solving Ordinary Differential
+/// Equations II, section IV.8; C. A. Kennedy and M. H. Carpenter, NASA/TM-2016-219173 (2016).
+///
+/// The slope of a stage is taken from its state, `k = (Y - base) / (h gamma)`, and not from `f(Y)`. It then
+/// also exists where `M` is singular, and an error in a stiff state is not multiplied by its stiffness.
+namespace bde
+
+/// Newton's method may leave this part of the allowed error in a stage.
+priv const STAGE: f64 = 0.1
+/// A factorisation is used while `h` is this close to its own, and for this many steps.
+priv const NEAR: f64 = 0.3
+
+/// The part of the step size that the error estimate allows which is really taken. Of steps with estimates alike, the error is then
+/// `SAFE_SHARE^q` of the allowed one. With 0.9 the work at equal error is the same, but the error at a given tolerance about twice as large.
+priv const SAFE_SHARE: f64 = 0.7
+
+/// A step grows only for a gain of this much, as it may need new factors.
+priv const WORTH_FACTORS: f64 = 1.2
+priv const STEPS: u64 = 30
+priv const MOST_ROUNDS: u64 = 6
+
+/// Solves the stages of one step from `t`, starting with the slope in the first part of `k`. Leaves the new
+/// state in `y1`, and adds the calls of `f` to `evals`. False if Newton's method does not converge.
+/// `relax` makes up for factors that belong to another step size, and `rate` is how much one round of
+/// Newton's method leaves of the error; it is kept from stage to stage.
+priv fn solve_stages<M: Dirk, P: Problem>(mut w: Stiff, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, h: f64, y: [f64], per: [f64], relax: f64, newton: f64, mut rate: f64, mut evals: u64) -> bool {
+    let n = w.linear.n
+    let s = Dirk.stages<M>()
+    let hg = h * Dirk.gamma<M>()
+    let plain = w.linear.mass.len() == 0
+    // No method has more stages.
+    let c = [0.0f64; 20]
+    for i in 1..s {
+        let at = i * n
+        // In a DAE an error that is left in a constraint does not fade when steps get shorter, so measure in each stage.
+        if w.linear.singular { rate = 1.0 }
+        // Guess the slope of this stage from the earlier ones.
+        for j in 0..i { c[j] = Dirk.guess<M>(i * s + j) }
+        sum_up(mut w.r, w.zero[0..n], w.k, c[0..i])
+        copy(mut w.k[at..at + n], w.r)
+        // The state that belongs to it.
+        for j in 0..i { c[j] = h * Dirk.a<M>(i * s + j) }
+        c[i] = hg
+        sum_up(mut w.y1[0..n], y, w.k, c[0..i + 1])
+        // Newton's method: correct the stage until the corrections are small.
+        let previous = 0.0f64
+        let converged = for round in 0..MOST_ROUNDS {
+            rhs(mut p, ask, t + Dirk.at<M>(i) * h, w.y1[0..n], mut w.f)
+            evals += 1
+            // How much the equation of the stage is missed by.
+            if plain {
+                missed(w.f, w.k[at..at + n], mut w.b)
+            } else {
+                w.linear.mass_times(w.k[at..at + n], mut w.b)
+                for x in 0..n { w.b[x] = w.f[x] - w.b[x] }
+            }
+            // Solve for a correction, and measure it.
+            w.linear.solve(mut w.b)
+            let size = relax * rms(w.b, per)
+            if !size.is_finite() { return false }
+            // Apply it to the state and its slope.
+            correct(relax, relax / hg, w.b, mut w.y1, mut w.k[at..at + n])
+            // How fast do the corrections shrink? Give up if they grow.
+            if round > 0 {
+                rate = (0.3 * rate).max(size / previous)
+                if size > 2.0 * previous { return false }
+            }
+            // Small enough: the stage is done.
+            if size * rate.min(1.0) <= newton { break true }
+            previous = size
+        } else { false }
+        if !converged { return false }
+    }
+    true
+}
+
+/// `b = f - k`.
+priv fn missed(f: [f64], k: [f64], mut b: [f64]) {
+    let n = k.len()
+    match n {
+        1 => missed_of(1, f, k, mut b)
+        2 => missed_of(2, f, k, mut b)
+        3 => missed_of(3, f, k, mut b)
+        4 => missed_of(4, f, k, mut b)
+        5 => missed_of(5, f, k, mut b)
+        6 => missed_of(6, f, k, mut b)
+        7 => missed_of(7, f, k, mut b)
+        8 => missed_of(8, f, k, mut b)
+        _ => missed_of(n, f, k, mut b)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn missed_of(n: u64, f: [f64], k: [f64], mut b: [f64]) { for x in 0..n { b[x] = f[x] - k[x] } }
+
+/// Adds the correction `b` to the state of a stage, `relax` times, and to its slope, `by` times.
+priv fn correct(relax: f64, by: f64, b: [f64], mut y: [f64], mut k: [f64]) {
+    let n = k.len()
+    match n {
+        1 => correct_of(1, relax, by, b, mut y, mut k)
+        2 => correct_of(2, relax, by, b, mut y, mut k)
+        3 => correct_of(3, relax, by, b, mut y, mut k)
+        4 => correct_of(4, relax, by, b, mut y, mut k)
+        5 => correct_of(5, relax, by, b, mut y, mut k)
+        6 => correct_of(6, relax, by, b, mut y, mut k)
+        7 => correct_of(7, relax, by, b, mut y, mut k)
+        8 => correct_of(8, relax, by, b, mut y, mut k)
+        _ => correct_of(n, relax, by, b, mut y, mut k)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn correct_of(n: u64, relax: f64, by: f64, b: [f64], mut y: [f64], mut k: [f64]) {
+    for x in 0..n {
+        y[x] += relax * b[x]
+        k[x] += by * b[x]
+    }
+}
+
+/// The slope of state `from` in `k`, made better for use between steps, goes to state `to`. The equations
+/// without a derivative hold all the time, so along the slope `df/dt + J k = 0`; a slope that comes from
+/// stages is only good to `h^2` there, and this makes it `h^3`. The other equations get a little worse, so the
+/// next step must not start from it. The slope belongs to `t` and the state in `y1`, and `dt` is a small time.
+///
+/// With `only`, the other equations are left alone: then the states without a rate are the only ones that this moves.
+priv fn bind_slope<P: Problem>(mut w: Stiff, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, from: u64, to: u64, dt: f64, only: bool) {
+    let n = w.linear.n
+    let d = (t + dt) - t
+    // A state a little further along the slope.
+    for i in 0..n { w.r[i] = w.y1[i] + d * w.k[from * n + i] }
+    // How much the constraints change on the way there.
+    rhs(mut p, ask, t, w.y1[0..n], mut w.f)
+    rhs(mut p, ask, t + d, w.r, mut w.ft)
+    for i in 0..n { w.b[i] = if w.linear.bare[i] { (w.ft[i] - w.f[i]) / d } else { 0.0 } }
+    // Correct the slope for that.
+    w.linear.solve(mut w.b)
+    for i in 0..n { w.k[to * n + i] = w.k[from * n + i] + if only && !w.linear.bare[i] { 0.0 } else { w.b[i] } }
+}
+
+/// The state at `x` in 0..1 of a step of size `h` is the cubic through the states and slopes at both ends, plus `x^2 (1 - x)^2 h` times the stages
+/// with the weights `middle`. These are its parts: how far it is on the way from the old state to the new one, how much of the first and of the
+/// last slope it has, and how much of the other stages.
+priv fn parts(x: f64) -> (f64, f64, f64, f64) {
+    let left = 1.0 - x
+    (x * x * (3.0 - 2.0 * x), x * left * left, -x * x * left, x * x * left * left)
+}
+
+/// The derivatives of `parts` by `x`.
+priv fn part_slopes(x: f64) -> (f64, f64, f64, f64) {
+    let left = 1.0 - x
+    (6.0 * x * left, left * (1.0 - 3.0 * x), x * (3.0 * x - 2.0), 2.0 * x * left * (1.0 - 2.0 * x))
+}
+
+/// The same as weights of the slopes in `k`: the way to the new state is a sum of them too, that of the last stage. The explicit methods use
+/// this as well. `first` and `last` say which slopes belong to the two states.
+@overflow(wrap)
+priv fn Table.weigh(table: Table, first: u64, last: u64, part: (f64, f64, f64, f64), h: f64) -> [f64; 20] {
+    let (way, start, end, middle) = part
+    let c = [0.0f64; 20]
+    let s = table.stages
+    for j in 0..s { c[j] = h * way * table.a[(s - 1) * s + j] }
+    for j in 0..table.middle.len() { c[j] += h * middle * table.middle[j] }
+    c[first] += h * start
+    c[last] += h * end
+    c
+}
+
+/// The state at `x`, and the columns behind it if `out` has room for them. In a DAE the other stages are not good enough to help, and the
+/// slopes come from `bind_slope`.
+fn within_all(x: f64, h: f64, table: Table, n: u64, y: [f64], k: [f64], columns: [f64], mut out: [f64]) {
+    let c = Table.weigh(table, table.first, table.last, parts(x), h)
+    sum_up(mut out[0..n], y[0..n], k, c[0..table.last + 1])
+    if out.len() > n {
+        let c = Table.weigh(table, 0, table.stages - 1, parts(x), h)
+        sum_up(mut out[n..], y[n..], columns, c[0..table.stages])
+    }
+}
+
+/// Only the states `which` at `x`.
+fn some_within(x: f64, h: f64, table: Table, y: [f64], k: [f64], which: [u64], mut out: [f64]) {
+    let c = Table.weigh(table, table.first, table.last, parts(x), h)
+    sum_up_some(which, mut out, y, k, c[0..table.last + 1])
+}
+
+/// The slope of the state at `x`. `zero` is a state of zeros.
+fn slope_within(x: f64, table: Table, zero: [f64], k: [f64], mut out: [f64]) {
+    let c = Table.weigh(table, table.first, table.last, part_slopes(x), 1.0)
+    sum_up(mut out, zero, k, c[0..table.last + 1])
+}
+
+/// Integrates `y` in place from `t0` to `t1`, in either direction, with method `M`. If `y` has columns for sensitivities behind the
+/// state, they are solved too; see `dirk_sens.blood`.
+pub fn dirk<M: Dirk, P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut y: [f64], t0: f64, t1: f64, o: Options, mut w: Stiff, mut save: Saves) -> Report {
+    dirk_with<M, P>(STAGE, mut p, ask, mut y, t0, t1, o, mut w, mut save)
+}
+
+/// The tests set `newton` themselves, to see the error of the method alone.
+priv fn dirk_with<M: Dirk, P: Problem>(newton: f64, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut y: [f64], t0: f64, t1: f64, o: Options, mut w: Stiff, mut save: Saves) -> Report {
+    let n = w.linear.n
+    let all = y.len()
+    let r = Report { status: .Success, t: t0 }
+    // Refuse bad input.
+    if n == 0 || !valid(o, n) || !t0.is_finite() || !t1.is_finite() || !all_finite(y) {
+        r.status = .BadInput
+        return r
+    }
+    // Derivatives: forward in columns, if `y` has them, or back over a tape.
+    let tape = save.tape.on
+    let wanted = tape || all > n
+    let sens = match Sens.ready(p, w.linear, save.tape, all, newton) {
+        .Ok(s) => s
+        .Err(status) => { return Report { status, t: t0 } }
+    }
+    // Room for the state and the stages, direction of time, and what watches events and saved times.
+    let s = Dirk.stages<M>()
+    w.fit(all)
+    let columns = Columns.new(if all > n { Dirk.stages<M>() } else { 0 }, all - n)
+    if w.k.len() < (s + 2) * n { w.k = Vec.filled((s + 2) * n, 0.0) }
+    let dir = if t1 >= t0 { 1.0 } else { -1.0 }
+    let track = Track.new(mut p, ask, t0, y)
+    track.speeds = Speeds.new(w.linear.mass.len() > 0, t1 - t0, o)
+    track.speeds.along = sens.along.clone()
+    save.tape.clear(p, w.linear, t0, o.rtol)
+    let has_bare = w.linear.bare.contains(true)
+    let table = dirk_table<M>(has_bare)
+    if tape { save.tape.table = table.clone() }
+    // Nothing to solve: only save.
+    if t0 == t1 {
+        let _ = save.tape.start(mut p, ask, mut w.linear, t0, y, false)
+        Track.restart(mut track, mut p, ask, mut save, dir, t0, y, o)
+        return r
+    }
+    // Largest step, and the counters before this solve.
+    let span = (t1 - t0).abs()
+    let h_max = if o.h_max > 0.0 { o.h_max.min(span) } else { span }
+    let before = (w.linear.evals, w.linear.jacobians, w.linear.factorisations)
+    let last_stage = (s - 1) * n
+    // Whether states between steps are needed that `bind_slope` has to help with.
+    let bind = has_bare && (save.times.len() > 0 || p.events() > 0)
+    // `bind_slope` has no exact derivative. So for derivatives, a state between steps is moved onto the constraints.
+    track.settles = bind && wanted
+    let c = Vec.with_capacity<f64>(s)
+    // One over the error allowed in each state.
+    let per = Vec.filled(all, 0.0f64)
+
+    // The error of a step goes with this power of its size.
+    let q = (std.num.min(Dirk.embedded_order<M>(), Dirk.order<M>()) + 1).to_f64()
+    let last_step = LastStep {}
+    // Where the solve stands: time and step size.
+    let t = t0
+    let h = 0.0f64
+    // The step with its direction. Blood 0.0.25 does not compile this function if the loop declares it.
+    let signed = 0.0f64
+    let restart = true
+    let rejected = false
+    // Why the last attempt failed.
+    let trouble = Status.StepTooSmall
+    // The factorisation: whether there is one, its step size, how many steps ago, and whether `J` belongs to `(t, y)`.
+    let have = false
+    let h_of = 0.0f64
+    let age: u64 = 0
+    let have_j = false
+    // How many steps ago the Jacobian was made, and whether the next factorisation needs a new one.
+    let j_age: u64 = 0
+    let new_j = true
+    // How much of the error a round of Newton's method leaves.
+    let rate = 1.0f64
+    r.status = .MaxSteps
+    // Each round is one attempt at a step.
+    while r.accepted + r.rejected < o.max_steps {
+        // Go to the next stop, such as a dose, or to the end.
+        let stop = p.next_stop(t)
+        let goal = if dir * (stop - t1) < 0.0 && dir * (stop - t) > 0.0 { stop } else { t1 }
+        let left = (goal - t).abs()
+        // Start afresh: at the beginning, and after an event or a stop.
+        if restart {
+            restart = false
+            last_step = LastStep {}
+            have = false
+            have_j = false
+            new_j = true
+            // The slope here; with a mass matrix, `settle` finds it and moves `y` onto the constraints.
+            if w.linear.mass.len() == 0 {
+                rhs(mut p, ask, t, y[0..n], mut w.k[0..n])
+                r.evals += 1
+                if !all_finite(w.k[0..n]) {
+                    r.status = .NonFinite
+                    break
+                }
+            } else {
+                if !Track.settle(mut track, mut w, mut p, ask, t, dir * left, mut y[0..n], o) {
+                    r.status = .Inconsistent
+                    break
+                }
+                copy(mut w.k[0..n], w.ft)
+                h = first_size(w.ft, y[0..n], t, left, o)
+                // A better slope for states inside the first step.
+                if bind {
+                    copy(mut w.y1[0..n], y[0..n])
+                    bind_slope(mut w, mut p, ask, t, 0, s, 1e-6 * dir * h.min(left), wanted)
+                    r.evals += 2
+                }
+            }
+            if wanted && Track.spoiled(mut track, mut save.tape, t) {
+                r.status = .NoDerivative
+                break
+            }
+            // The derivatives of the states without a rate.
+            if Sens.begin(mut sens, mut p, ask, mut w.linear, mut save.tape, true, t, mut y) is .Some(status) {
+                r.status = status
+                break
+            }
+            // Save this state, if its time was asked for.
+            Track.restart(mut track, mut p, ask, mut save, dir, t, y, o)
+            // A stop at the very start, such as a first dose: answer it, and start again from there.
+            if t == t0 && p.next_stop(t) == t {
+                Track.stop(mut track, mut p, ask, mut save, t, mut y)
+                restart = true
+                continue
+            }
+            // Choose the first step size.
+            if o.h0 > 0.0 { h = o.h0 } else if w.linear.mass.len() == 0 {
+                h = initial_step({ tt, yy, out => rhs(mut p, ask, tt, yy, mut out) }, t, dir, left, Dirk.order<M>(), y[0..n], mut w.k, mut w.y1[0..n], o)
+                r.evals += 1
+            }
+            h = h.min(h_max)
+            // With a mass matrix, `settle` has just made a Jacobian (df/dy).
+            have_j = w.linear.mass.len() > 0 && !wanted
+            // The slopes of the columns.
+            if sens.m > 0 && !Sens.start(mut sens, mut p, ask, mut w.linear, t, dir * h.min(left), y, w.ft, mut columns.k[0..all - n]) {
+                r.status = .NoDerivative
+                break
+            }
+        }
+        // Do not step past the goal, and avoid a tiny last step.
+        let last = h >= left * (1.0 - 1e-9)
+        let step = if last { left } else if h > 0.5 * left && h < left { 0.5 * left } else { h }
+        // Give up if the step is lost in the rounding of t.
+        if !last && step <= least_step(t) {
+            r.status = trouble
+            break
+        }
+        signed = dir * step
+        // The error allowed at this state.
+        allow(y[0..n], o, mut per[0..n])
+        Sens.allowed(sens, y[n..all], o, mut per[n..all])
+
+        let converged = false
+        let singular = false
+        // The derivatives have just made a Jacobian for this state.
+        let keep = if sens.m > 0 { 2 } else { w.linear.keep(o) }
+        // Solve the stages; if that fails, once more with a newer matrix.
+        while true {
+            // Factor M / (h gamma) - J, if the old factors are too far off or too old.
+            if !have || (signed / h_of - 1.0).abs() > NEAR || age >= STEPS {
+                // First a new Jacobian, if it is time for one.
+                if !have_j && (new_j || j_age >= keep) {
+                    rhs(mut p, ask, t, y[0..n], mut w.f)
+                    r.evals += 1
+                    w.linear.differentiate(mut p, ask, t, y[0..n], w.f, o)
+                    have_j = true
+                    new_j = false
+                    j_age = 0
+                }
+                have = w.linear.factor(ask, 1.0 / (signed * Dirk.gamma<M>()))
+                // No usable factors: try a new Jacobian, or give up this step.
+                if !have {
+                    if !have_j {
+                        new_j = true
+                        continue
+                    }
+                    singular = true
+                    break
+                }
+                h_of = signed
+                age = 0
+                rate = 1.0
+                sens.rate = 1.0
+            }
+            // Derivatives need stages that are solved well. With another step size the old factors are less good, so measure it anew.
+            if wanted && signed != h_of {
+                rate = 1.0
+                sens.rate = 1.0
+            }
+            // All stages; `relax` makes up for factors of another step size.
+            let relax = 2.0 * signed / (h_of + signed)
+            converged = solve_stages<M, P>(mut w, mut p, ask, t, signed, y[0..n], per[0..n], relax, newton, mut rate, mut r.evals)
+            // With the right `J` and the right step size, only a smaller step can help.
+            if converged || (have_j && h_of == signed) { break }
+            have = false
+            new_j = true
+        }
+        // Newton's method failed: try again with a quarter of the step.
+        if !converged {
+            r.rejected += 1
+            rejected = true
+            h = 0.25 * step
+            trouble = why_failed(singular, all_finite(w.f))
+            continue
+        }
+
+        // The plain estimate is much too large for stiff states. `(M / (h gamma) - J)^-1 M / (h gamma)` leaves
+        // slow states alone and damps stiff ones, and sees only the part that has a derivative.
+        let per_hg = 1.0 / (h_of * Dirk.gamma<M>())
+        c.truncate(0)
+        for j in 0..s { c.push(signed * per_hg * Dirk.e<M>(j)) }
+        sum_up(mut w.r, w.zero[0..n], w.k, c)
+        w.linear.mass_times(w.r, mut w.b)
+        w.linear.solve(mut w.b)
+        let err = scaled_norm(w.b, y[0..n], w.y1[0..n], o)
+        // Where the step ends. States inside it may need a better slope there.
+        let t_new = if last { goal } else { t + signed }
+        if bind && err <= 1.0 {
+            bind_slope(mut w, mut p, ask, t_new, s - 1, s + 1, 1e-6 * signed, wanted)
+            r.evals += 2
+        }
+        // Where a state inside the step is needed, that has to be good enough too.
+        if err <= 1.0 && Track.inside(mut track, mut p, ask, save, dir, t, t_new, w.y1, { x, out => within_all(x, signed, table, n, y, w.k, columns.k, mut out) }, { x, which, out => some_within(x, signed, table, y[0..n], w.k, which, mut out) }) {
+            slope_within(LOOK, table, w.zero[0..n], w.k, mut w.r)
+            Track.defect(mut track, mut p, ask, w.linear, t, signed, { x, out => within_all(x, signed, table, n, y, w.k, columns.k, mut out) }, w.r)
+            r.evals += 1
+            w.linear.solve(mut track.d)
+            err = larger(err, BETWEEN * (signed / (h_of * Dirk.gamma<M>())).abs() * scaled_norm(track.d, y[0..n], w.y1[0..n], o))
+        }
+        // Now the columns, whose error counts too.
+        if err <= 1.0 && sens.m > 0 {
+            let made = w.linear.factorisations
+            match Sens.dirk_step<M, P>(mut sens, mut columns, table, mut w, mut p, ask, t, signed, mut h_of, y, per) {
+                .None => {
+                    r.status = .NoSensitivities
+                    break
+                }
+                .Some(more) => { err = larger(err, more) }
+            }
+            // `J` is that at the last stage now, and the factors may be new.
+            have_j = false
+            new_j = false
+            j_age = 0
+            if w.linear.factorisations > made {
+                age = 0
+                rate = 1.0
+            }
+            if !(err < std.f64.INFINITY) { have = false }
+        }
+        // Too large an error: try again with a shorter step.
+        if !(err <= 1.0) {
+            r.rejected += 1
+            rejected = true
+            h = step * if err.is_finite() { (SAFE_SHARE * err.pow(-1.0 / q)).max(0.2) } else { 0.1 }
+            trouble = why_failed(false, err.is_finite())
+            continue
+        }
+
+        // The step is good. Note it, with the Jacobians of its stages.
+        if tape && !save.tape.stages_step(mut p, ask, mut w, t, t_new, signed, y) {
+            r.status = .NoSensitivities
+            break
+        }
+        // Save states, and find the first event in the step, if there is one.
+        r.accepted += 1
+        age += 1
+        let (after, at) = Track.step(mut track, mut p, ask, mut save, dir, t, t_new, w.y1, { x, out => within_all(x, signed, table, n, y, w.k, columns.k, mut out) })
+        track.state(w.y1, mut y)
+        if tape && at == t { save.tape.drop_step() }
+        t = at
+        r.t = t
+        // The Jacobian is now one step old. If Newton's method was slow, ask for a new one.
+        have_j = false
+        j_age += 1
+        if rate > SLOW && rate < 1.0 && !wanted { new_j = true }
+        // After an event: end the solve, or start afresh from there.
+        match after {
+            .Stop => {
+                r.events += track.count
+                r.status = .Stopped
+                restart = true
+                break
+            }
+            .Changed => {
+                r.events += track.count
+                restart = true
+            }
+            .Go => {}
+        }
+        // At a stop, such as a dose, the model may change the state.
+        if t == goal && goal != t1 {
+            Track.stop(mut track, mut p, ask, mut save, t, mut y)
+            restart = true
+        }
+        // The end is reached.
+        if t == t1 {
+            r.status = .Success
+            break
+        }
+        // The last stage is the new state, so its slope starts the next step.
+        for i in 0..n { w.k[i] = w.k[last_stage + i] }
+        if bind { for i in 0..n { w.k[s * n + i] = w.k[(s + 1) * n + i] } }
+        Columns.next(mut columns)
+        // Choose the next step size from this error, and from how it changed since the last step.
+        err = err.max(1e-10)
+        let grow = (SAFE_SHARE * err.pow(-1.0 / q).min(last_step.trend(step, err, q))).clamp(0.2, 8.0)
+        if rejected { grow = grow.min(1.0) }
+        if grow > 1.0 && grow < WORTH_FACTORS { grow = 1.0 }
+        h = (step * grow).min(h_max)
+        rejected = false
+        trouble = .StepTooSmall
+    }
+    // The solve is over: if the state was changed, move a DAE onto its constraints.
+    if restart && !Track.settle_end(mut track, mut w, mut p, ask, r.status, t, dir * span, mut y[0..n], o) { r.status = .Inconsistent }
+    r.status = Sens.finish(mut sens, mut p, ask, mut w.linear, mut save.tape, r.status, restart, mut track, t, mut y)
+    if restart { Track.save_after(track, mut save, t, y, o) }
+    // Count the work of this solve.
+    r.evals += w.linear.evals - before.0
+    r.jacobians = w.linear.jacobians - before.1
+    r.factorisations = w.linear.factorisations - before.2
+    r
+}

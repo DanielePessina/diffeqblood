@@ -1,0 +1,86 @@
+/// One call for all methods with events, saved states and derivatives, chosen while the program runs.
+namespace bde
+
+/// The last three are explicit: only for problems that are not stiff, and without a mass matrix.
+@derive(Copy, Eq, Show)
+pub enum Method { Rosenbrock23, Rodas3P, Rodas4, Rodas4P, Rodas4P2, Rodas5, Rodas5P, Rodas6P, TrBdf2, Kvaerno3, Kvaerno4, Kvaerno5, KenCarp4, KenCarp5, Bdf, Radau5, Bs3, Dopri5, Tsit5 }
+
+/// An explicit method solves no equations, so it needs no Jacobian, except for derivatives.
+pub fn Method.is_explicit(method: Method) -> bool { method is .Bs3 | .Dopri5 | .Tsit5 }
+
+/// The method with this name, in lower case, such as `rodas5p`.
+pub fn Method.named(name: str) -> Option<Method> {
+    match name {
+        "rosenbrock23" => .Some(.Rosenbrock23)
+        "rodas3p" => .Some(.Rodas3P)
+        "rodas4" => .Some(.Rodas4)
+        "rodas4p" => .Some(.Rodas4P)
+        "rodas4p2" => .Some(.Rodas4P2)
+        "rodas5" => .Some(.Rodas5)
+        "rodas5p" => .Some(.Rodas5P)
+        "rodas6p" => .Some(.Rodas6P)
+        "trbdf2" => .Some(.TrBdf2)
+        "kvaerno3" => .Some(.Kvaerno3)
+        "kvaerno4" => .Some(.Kvaerno4)
+        "kvaerno5" => .Some(.Kvaerno5)
+        "kencarp4" => .Some(.KenCarp4)
+        "kencarp5" => .Some(.KenCarp5)
+        "bdf" => .Some(.Bdf)
+        "radau5" => .Some(.Radau5)
+        "bs3" => .Some(.Bs3)
+        "dopri5" => .Some(.Dopri5)
+        "tsit5" => .Some(.Tsit5)
+        _ => .None
+    }
+}
+
+/// Integrates `y` in place from `t0` to `t1`, in either direction.
+pub fn integrate<P: Problem>(method: Method, mut p: P, mut y: [f64], t0: f64, t1: f64, o: Options, mut w: Stiff, mut save: Saves) -> Report {
+    match method {
+        .Rosenbrock23 => rosenbrock<Rosenbrock23, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Rodas3P => rosenbrock<Rodas3P, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Rodas4 => rosenbrock<Rodas4, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Rodas4P => rosenbrock<Rodas4P, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Rodas4P2 => rosenbrock<Rodas4P2, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Rodas5 => rosenbrock<Rodas5, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Rodas5P => rosenbrock<Rodas5P, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Rodas6P => rosenbrock<Rodas6P, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .TrBdf2 => dirk<TrBdf2, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Kvaerno3 => dirk<Kvaerno3, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Kvaerno4 => dirk<Kvaerno4, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Kvaerno5 => dirk<Kvaerno5, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .KenCarp4 => dirk<KenCarp4, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .KenCarp5 => dirk<KenCarp5, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Bdf => bdf(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Radau5 => radau(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Bs3 => explicit<Bs3, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Dopri5 => explicit<Dopri5, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+        .Tsit5 => explicit<Tsit5, P>(mut p, never, mut y, t0, t1, o, mut w, mut save)
+    }
+}
+
+/// The same for a model that is not written in Blood; see `Ask`. If `integrate` called this, there would be only one
+/// list of methods, but then the compiler makes Radau run 5 to 11% more instructions.
+pub fn integrate_outside<P: Problem>(method: Method, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut y: [f64], t0: f64, t1: f64, o: Options, mut w: Stiff, mut save: Saves) -> Report {
+    match method {
+        .Rosenbrock23 => rosenbrock<Rosenbrock23, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Rodas3P => rosenbrock<Rodas3P, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Rodas4 => rosenbrock<Rodas4, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Rodas4P => rosenbrock<Rodas4P, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Rodas4P2 => rosenbrock<Rodas4P2, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Rodas5 => rosenbrock<Rodas5, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Rodas5P => rosenbrock<Rodas5P, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Rodas6P => rosenbrock<Rodas6P, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .TrBdf2 => dirk<TrBdf2, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Kvaerno3 => dirk<Kvaerno3, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Kvaerno4 => dirk<Kvaerno4, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Kvaerno5 => dirk<Kvaerno5, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .KenCarp4 => dirk<KenCarp4, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .KenCarp5 => dirk<KenCarp5, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Bdf => bdf(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Radau5 => radau(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Bs3 => explicit<Bs3, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Dopri5 => explicit<Dopri5, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+        .Tsit5 => explicit<Tsit5, P>(mut p, ask, mut y, t0, t1, o, mut w, mut save)
+    }
+}

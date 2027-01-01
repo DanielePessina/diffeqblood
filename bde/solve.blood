@@ -1,0 +1,473 @@
+/// Explicit Runge-Kutta time stepping: fixed step (`solve_fixed`) and adaptive (`solve`).
+/// Also the options, the report and some helpers that all methods share.
+namespace bde
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Success
+    /// `max_steps` attempts were used before reaching `t1`.
+    MaxSteps
+    /// Even the shortest step that still moves `t` had too large an error, though all its numbers were finite. The solution may go to
+    /// infinity or jump here, or the tolerance is too tight. See `least_step`.
+    StepTooSmall
+    /// The state or derivative stopped being finite and a smaller step did not help.
+    NonFinite
+    /// Rejected before stepping: empty or non-finite input, or a bad option.
+    BadInput
+    /// The matrix of an implicit method could not be factored, even with a much smaller step.
+    Singular
+    /// No state that satisfies the equations without a derivative was found near the start, an event or a stop. If two events or stops at one
+    /// time fit only together, put both changes in one.
+    Inconsistent
+    /// The mass matrix is singular, and this method is only for ODEs. An explicit method takes no mass matrix at all.
+    NotForDaes
+    /// An event ended the solve early.
+    Stopped
+    /// Adaptive stepping needs a method with an embedded error estimate.
+    NoErrorEstimate
+    /// Sensitivities were asked for, but this method or model cannot give them.
+    NoSensitivities
+    /// An event function only touched zero, so the time of the event has no derivative by the parameters.
+    NoDerivative
+    /// The tape for the way back reached its limit; see `Tape.limit`.
+    TapeFull
+}
+
+/// `error <= atol + rtol * max(|y_old|, |y_new|)` in the RMS sense over components, for the error of one step.
+@derive(Copy)
+pub struct Options {
+    rtol: f64 = 1e-6
+    atol: f64 = 1e-9
+    /// If not empty, one for each state, instead of `atol`. Infinity leaves a state out.
+    atols: [f64] = []
+    /// First step size; 0 picks one automatically.
+    h0: f64 = 0.0
+    /// Largest step size; 0 means the whole interval.
+    h_max: f64 = 0.0
+    max_steps: u64 = 100000
+    /// The highest order that BDF may use, from 1 to 6.
+    max_order: u64 = 5
+    /// For how many steps BDF and the ESDIRK methods may keep a Jacobian, if Newton's method goes well with it. 0: each
+    /// factorisation gets a new one. None: 50 if it takes more than 10 evaluations, by differences, otherwise 0.
+    /// See docs/jacobian-reuse.md.
+    keep_jacobian: Option<u64> = .None
+    /// Who solves the linear systems, only for BDF.
+    linear: LinearSolver = .Auto
+    /// A state saved at the instant of an event or a stop is the one before it, not the one after.
+    before: bool = false
+}
+
+/// What happened. `t` is where the state in `y` belongs, also after a failure.
+@derive(Copy, Show)
+pub struct Report {
+    status: Status
+    t: f64
+    evals: u64 = 0
+    accepted: u64 = 0
+    rejected: u64 = 0
+    /// Only for implicit methods.
+    jacobians: u64 = 0
+    factorisations: u64 = 0
+    /// Products by the Jacobian, for GMRES.
+    products: u64 = 0
+    events: u64 = 0
+}
+
+/// Reusable scratch memory. Solving again with the same dimension allocates nothing.
+pub struct Work {
+    priv k: Vec<f64>
+    priv y1: Vec<f64>
+    priv error: Vec<f64>
+}
+
+pub fn Work.new() -> Work { Work { k: [], y1: [], error: [] } }
+
+priv fn Work.fit(mut w: Work, stages: u64, n: u64) {
+    // Allocate only if the old memory does not fit.
+    if w.y1.len() == n && w.k.len() >= stages * n { return }
+    w.k = Vec.filled(stages * n, 0.0)
+    w.y1 = Vec.filled(n, 0.0)
+    w.error = Vec.filled(n, 0.0)
+}
+
+/// A coefficient of the row that starts at `row` in `a`, or of `b` for the final sum.
+@inline(always)
+priv fn weight<M: Tableau>(final: bool, row: u64, j: u64) -> f64 {
+    if final { Tableau.b<M>(j) } else { Tableau.a<M>(row + j) }
+}
+
+/// `out = y + h * sum_j a_j * k_j` over the first `m` stages, in one pass over the state. The coefficients start at `row` in `a`.
+///
+/// With `last`, this is the new state. The same pass then puts `sum_j e_j * k_j` in `error`, as reading the stages is what takes time.
+@inline(always)
+priv fn combine<M: Tableau>(mut out: [f64], mut error: [f64], y: [f64], k: [f64], m: u64, h: f64, last: bool, row: u64) {
+    match y.len() {
+        1 => combine_of<M>(1, mut out, mut error, y, k, m, h, last, row)
+        2 => combine_of<M>(2, mut out, mut error, y, k, m, h, last, row)
+        3 => combine_of<M>(3, mut out, mut error, y, k, m, h, last, row)
+        4 => combine_of<M>(4, mut out, mut error, y, k, m, h, last, row)
+        5 => combine_of<M>(5, mut out, mut error, y, k, m, h, last, row)
+        6 => combine_of<M>(6, mut out, mut error, y, k, m, h, last, row)
+        7 => combine_of<M>(7, mut out, mut error, y, k, m, h, last, row)
+        8 => combine_of<M>(8, mut out, mut error, y, k, m, h, last, row)
+        _ => combine_of<M>(y.len(), mut out, mut error, y, k, m, h, last, row)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn combine_of<M: Tableau>(n: u64, mut out: [f64], mut error: [f64], y: [f64], k: [f64], m: u64, h: f64, last: bool, row: u64) {
+    let i: u64 = 0
+    // Sixteen states at a time, then four.
+    while i + 16 <= n {
+        combine_sixteen<M>(n, mut out, mut error, y, k, m, h, last, row, i)
+        i += 16
+    }
+    while i + 4 <= n {
+        let (sum, err) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0))
+        for j in 0..m {
+            let slope = std.simd.f64x4.load_slice(k, j * n + i)
+            sum = std.simd.f64x4.fma(std.simd.f64x4.splat(weight<M>(last, row, j)), slope, sum)
+            if last { err = std.simd.f64x4.fma(std.simd.f64x4.splat(Tableau.e<M>(j)), slope, err) }
+        }
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(std.simd.f64x4.splat(h), sum, std.simd.f64x4.load_slice(y, i)), mut out, i)
+        if last { std.simd.f64x4.store_slice(err, mut error, i) }
+        i += 4
+    }
+    // Then the last few, one by one.
+    while i < n {
+        let (sum, err) = (0.0f64, 0.0f64)
+        for j in 0..m {
+            sum = std.f64.fma(weight<M>(last, row, j), k[j * n + i], sum)
+            if last { err = std.f64.fma(Tableau.e<M>(j), k[j * n + i], err) }
+        }
+        out[i] = std.f64.fma(h, sum, y[i])
+        if last { error[i] = err }
+        i += 1
+    }
+}
+
+/// The same for sixteen states, from state `i` on.
+@inline(always) @overflow(wrap)
+priv fn combine_sixteen<M: Tableau>(n: u64, mut out: [f64], mut error: [f64], y: [f64], k: [f64], m: u64, h: f64, last: bool, row: u64, i: u64) {
+    let zero = std.simd.f64x4.splat(0.0)
+    let (a0, a1, a2, a3) = (zero, zero, zero, zero)
+    let (e0, e1, e2, e3) = (zero, zero, zero, zero)
+    for j in 0..m {
+        let c = std.simd.f64x4.splat(weight<M>(last, row, j))
+        let kj = k[j * n + i..j * n + i + 16]
+        let (k0, k1, k2, k3) = (std.simd.f64x4.load_slice(kj, 0), std.simd.f64x4.load_slice(kj, 4), std.simd.f64x4.load_slice(kj, 8), std.simd.f64x4.load_slice(kj, 12))
+        a0 = std.simd.f64x4.fma(c, k0, a0)
+        a1 = std.simd.f64x4.fma(c, k1, a1)
+        a2 = std.simd.f64x4.fma(c, k2, a2)
+        a3 = std.simd.f64x4.fma(c, k3, a3)
+        if last {
+            let e = std.simd.f64x4.splat(Tableau.e<M>(j))
+            e0 = std.simd.f64x4.fma(e, k0, e0)
+            e1 = std.simd.f64x4.fma(e, k1, e1)
+            e2 = std.simd.f64x4.fma(e, k2, e2)
+            e3 = std.simd.f64x4.fma(e, k3, e3)
+        }
+    }
+    // Multiply the sum by h, and add y.
+    let hh = std.simd.f64x4.splat(h)
+    let yi = y[i..i + 16]
+    std.simd.f64x4.store_slice(std.simd.f64x4.fma(hh, a0, std.simd.f64x4.load_slice(yi, 0)), mut out, i)
+    std.simd.f64x4.store_slice(std.simd.f64x4.fma(hh, a1, std.simd.f64x4.load_slice(yi, 4)), mut out, i + 4)
+    std.simd.f64x4.store_slice(std.simd.f64x4.fma(hh, a2, std.simd.f64x4.load_slice(yi, 8)), mut out, i + 8)
+    std.simd.f64x4.store_slice(std.simd.f64x4.fma(hh, a3, std.simd.f64x4.load_slice(yi, 12)), mut out, i + 12)
+    if last {
+        std.simd.f64x4.store_slice(e0, mut error, i)
+        std.simd.f64x4.store_slice(e1, mut error, i + 4)
+        std.simd.f64x4.store_slice(e2, mut error, i + 8)
+        std.simd.f64x4.store_slice(e3, mut error, i + 12)
+    }
+}
+
+/// Fills stages 1.. of `k` (stage 0 must hold `f(t, y)`) and leaves the new state in `y1`, and in `error` what `error_norm` needs.
+@inline
+priv fn attempt<M: Tableau>(f: (f64, [f64], mut [f64]) -> (), t: f64, h: f64, y: [f64], mut k: [f64], mut y1: [f64], mut error: [f64]) {
+    let n = y.len()
+    let s = Tableau.stages<M>()
+    let row: u64 = 0
+    // Each stage: move along the slopes found so far, and evaluate f there. With FSAL the last stage is evaluated at the new state.
+    for i in 1..s {
+        if Tableau.fsal<M>() && i == s - 1 { combine<M>(mut y1, mut error, y, k, i, h, true, row) } else { combine<M>(mut y1, mut error, y, k, i, h, false, row) }
+        f(t + Tableau.c<M>(i) * h, y1, mut k[i * n..(i + 1) * n])
+        row += i
+    }
+    if !Tableau.fsal<M>() { combine<M>(mut y1, mut error, y, k, s, h, true, row) }
+}
+
+/// RMS of the error estimate divided by the per-component tolerance; accept when <= 1. With FSAL, `error` does not have the last stage yet.
+@inline
+priv fn error_norm<M: Tableau>(h: f64, y: [f64], y1: [f64], error: [f64], k: [f64], o: Options) -> f64 {
+    match y.len() {
+        1 => error_norm_of<M>(1, h, y, y1, error, k, o)
+        2 => error_norm_of<M>(2, h, y, y1, error, k, o)
+        3 => error_norm_of<M>(3, h, y, y1, error, k, o)
+        4 => error_norm_of<M>(4, h, y, y1, error, k, o)
+        5 => error_norm_of<M>(5, h, y, y1, error, k, o)
+        6 => error_norm_of<M>(6, h, y, y1, error, k, o)
+        7 => error_norm_of<M>(7, h, y, y1, error, k, o)
+        8 => error_norm_of<M>(8, h, y, y1, error, k, o)
+        _ => error_norm_of<M>(y.len(), h, y, y1, error, k, o)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn error_norm_of<M: Tableau>(n: u64, h: f64, y: [f64], y1: [f64], error: [f64], k: [f64], o: Options) -> f64 {
+    let end = Tableau.stages<M>() - 1
+    let e = if Tableau.fsal<M>() { Tableau.e<M>(end) } else { 0.0 }
+    let slope = k[end * n..(end + 1) * n]
+    let ee = std.simd.f64x4.splat(e)
+    let (s0, s1) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0))
+    let i: u64 = 0
+    // The error over the tolerance, squared and summed: eight states at a time, then four.
+    while i + 8 <= n {
+        let r0 = over_allowed(std.simd.f64x4.fma(ee, std.simd.f64x4.load_slice(slope, i), std.simd.f64x4.load_slice(error, i)), h, y, y1, i, o)
+        let r1 = over_allowed(std.simd.f64x4.fma(ee, std.simd.f64x4.load_slice(slope, i + 4), std.simd.f64x4.load_slice(error, i + 4)), h, y, y1, i + 4, o)
+        s0 = std.simd.f64x4.fma(r0, r0, s0)
+        s1 = std.simd.f64x4.fma(r1, r1, s1)
+        i += 8
+    }
+    if i + 4 <= n {
+        let r = over_allowed(std.simd.f64x4.fma(ee, std.simd.f64x4.load_slice(slope, i), std.simd.f64x4.load_slice(error, i)), h, y, y1, i, o)
+        s0 = std.simd.f64x4.fma(r, r, s0)
+        i += 4
+    }
+    let sum = std.simd.f64x4.reduce_add(s0 + s1)
+    // The states that are left.
+    while i < n {
+        let r = h * std.f64.fma(e, slope[i], error[i]) / (o.floor(i) + o.rtol * y[i].abs().max(y1[i].abs()))
+        sum += r * r
+        i += 1
+    }
+    // Root of the mean.
+    (sum / n.to_f64()).sqrt()
+}
+
+/// `h err` of four states, divided by the error allowed there.
+@inline(always)
+priv fn over_allowed(err: simd<f64, 4>, h: f64, y: [f64], y1: [f64], i: u64, o: Options) -> simd<f64, 4> {
+    let a = std.simd.f64x4.load_slice(y, i)
+    let b = std.simd.f64x4.load_slice(y1, i)
+    let big = std.simd.f64x4.max(std.simd.f64x4.abs(a), std.simd.f64x4.abs(b))
+    std.simd.f64x4.splat(h) * err / std.simd.f64x4.fma(std.simd.f64x4.splat(o.rtol), big, o.floors(i))
+}
+
+/// No step from `t` is shorter than this: next to `t`, a shorter one would be lost in rounding. At `t = 0` nothing gets lost, and the
+/// second number only ends a solve that fails with every step. The length of the solve has no part in this: a solve to 1e11 may
+/// have to start with steps of 1e-6.
+fn least_step(t: f64) -> f64 { (4.0 * std.f64.EPSILON * t.abs()).max(1e-40) }
+
+/// The last good step: its size, 0 if there is none, and its error, where 1 is allowed.
+@derive(Copy)
+priv struct LastStep { h: f64 = 0.0, err: f64 = 0.0 }
+
+/// By what a step size may be multiplied if the error goes on to change as it did since the last step; infinite if there is none. The
+/// error goes with `h^q`. Then this step is the last one.
+///
+/// K. Gustafsson, ACM Transactions on Mathematical Software 20 (1994), 496; E. Hairer and G. Wanner, Solving Ordinary Differential
+/// Equations II, section IV.8. We saw it in `RADCOR` of Hairer and Wanner's RADAU5, and for ESDIRK methods in `PredictiveController` of
+/// OrdinaryDiffEq.jl.
+fn LastStep.trend(mut l: LastStep, h: f64, err: f64, q: f64) -> f64 {
+    let last = l
+    l = LastStep { h, err: err.max(1e-2) }
+    if last.h > 0.0 { h / last.h * (last.err / (err * err)).pow(1.0 / q) } else { std.f64.INFINITY }
+}
+
+/// Why an attempt at a step failed: `finite` says whether all numbers were, and `singular` whether the matrix had no factors. This is
+/// the status of the solve if no shorter step is left.
+fn why_failed(singular: bool, finite: bool) -> Status { if !finite { .NonFinite } else if singular { .Singular } else { .StepTooSmall } }
+
+/// Written so that a NaN option fails.
+priv fn valid(o: Options, n: u64) -> bool {
+    for i in 0..o.atols.len() { if !(o.atols[i] >= 0.0 && o.rtol + o.atols[i] > 0.0) { return false } }
+    let floors = o.atols.len() == n || (o.atols.len() == 0 && o.atol >= 0.0 && o.rtol + o.atol > 0.0)
+    floors && o.rtol >= 0.0 && o.h0 >= 0.0 && o.h_max >= 0.0
+}
+
+/// The absolute tolerance of state `i`.
+@inline(always)
+fn Options.floor(o: Options, i: u64) -> f64 { if o.atols.len() == 0 { o.atol } else { o.atols[i] } }
+@inline(always)
+fn Options.floors(o: Options, i: u64) -> simd<f64, 4> { if o.atols.len() == 0 { std.simd.f64x4.splat(o.atol) } else { std.simd.f64x4.load_slice(o.atols, i) } }
+
+priv fn all_finite(xs: [f64]) -> bool {
+    for x in xs {
+        if !x.is_finite() { return false }
+    }
+    true
+}
+
+/// Automatic first step (Hairer, Norsett & Wanner, Solving ODEs I, II.4). One evaluation.
+priv fn initial_step(f: (f64, [f64], mut [f64]) -> (), t: f64, dir: f64, span: f64, order: u64, y: [f64], mut k: [f64], mut y1: [f64], o: Options) -> f64 {
+    let n = y.len()
+    // Size of the state and of its slope, in units of the tolerance.
+    let d0 = 0.0
+    let d1 = 0.0
+    for i in 0..n {
+        let sc = o.floor(i) + o.rtol * y[i].abs()
+        d0 += (y[i] / sc) * (y[i] / sc)
+        d1 += (k[i] / sc) * (k[i] / sc)
+    }
+    d0 = (d0 / n.to_f64()).sqrt()
+    d1 = (d1 / n.to_f64()).sqrt()
+    // First guess: a step that changes the state by about 1%.
+    let h0 = if d0 < 1e-5 || d1 < 1e-5 { 1e-6 } else { 0.01 * d0 / d1 }
+    h0 = h0.min(span)
+    // One Euler step with it, to see how fast the slope changes.
+    for i in 0..n { y1[i] = y[i] + dir * h0 * k[i] }
+    f(t + dir * h0, y1, mut k[n..2 * n])
+    // Estimate the second derivative from the two slopes.
+    let d2 = 0.0
+    for i in 0..n {
+        let r = (k[n + i] - k[i]) / (o.floor(i) + o.rtol * y[i].abs())
+        d2 += r * r
+    }
+    d2 = (d2 / n.to_f64()).sqrt() / h0
+    // Choose h so that the error of one step should stay small.
+    let d = d1.max(d2)
+    let h1 = if d <= 1e-15 { (h0 * 1e-3).max(1e-6) } else { (0.01 / d).pow(1.0 / (order + 1).to_f64()) }
+    let h = (100.0 * h0).min(h1)
+    if !h.is_finite() { h = h0 }
+    // A guess that is too short is worth an attempt with a step that is not.
+    h.max(4.0 * least_step(t)).min(span)
+}
+
+/// Takes `steps` equal steps of method `M` from `t0` to `t1`, updating `y` in place.
+pub fn solve_fixed<M: Tableau>(f: (f64, [f64], mut [f64]) -> (), mut y: [f64], t0: f64, t1: f64, steps: u64, mut w: Work) -> Report {
+    let n = y.len()
+    // Refuse bad input.
+    if n == 0 || steps == 0 || !t0.is_finite() || !t1.is_finite() || !all_finite(y) {
+        return Report { status: .BadInput, t: t0 }
+    }
+    let s = Tableau.stages<M>()
+    // Make room for the stages.
+    w.fit(s, n)
+    let r = Report { status: .Success, t: t0 }
+    let h = (t1 - t0) / steps.to_f64()
+    let have_k0 = false
+    // Take the steps one after another.
+    for i in 0..steps {
+        let t = t0 + i.to_f64() * h
+        // The slope at the start of the step, unless the last one left it.
+        if !have_k0 {
+            f(t, y, mut w.k[0..n])
+            r.evals += 1
+        }
+        // Make one step.
+        attempt<M>(f, t, h, y, mut w.k, mut w.y1, mut w.error)
+        r.evals += s - 1
+        if !all_finite(w.y1) {
+            r.status = .NonFinite
+            return r
+        }
+        // Go on to the new state.
+        for j in 0..n { y[j] = w.y1[j] }
+        // The last slope of this step is the first of the next.
+        if Tableau.fsal<M>() {
+            for j in 0..n { w.k[j] = w.k[(s - 1) * n + j] }
+            have_k0 = true
+        }
+        r.accepted += 1
+        r.t = t0 + (i + 1).to_f64() * h
+    }
+    r.t = t1
+    r
+}
+
+/// Integrates `y` in place from `t0` to `t1` (either direction) with an adaptive step.
+pub fn solve<M: Tableau>(f: (f64, [f64], mut [f64]) -> (), mut y: [f64], t0: f64, t1: f64, o: Options, mut w: Work) -> Report {
+    let n = y.len()
+    let r = Report { status: .Success, t: t0 }
+    // Refuse bad input, and methods that cannot estimate their error.
+    if n == 0 || !valid(o, n) || !t0.is_finite() || !t1.is_finite() || !all_finite(y) {
+        r.status = .BadInput
+        return r
+    }
+    if Tableau.embedded_order<M>() == 0 {
+        r.status = .NoErrorEstimate
+        return r
+    }
+    if t0 == t1 { return r }
+    // Memory, direction of time, and largest step.
+    let s = Tableau.stages<M>()
+    w.fit(s, n)
+    let span = (t1 - t0).abs()
+    let dir = if t1 > t0 { 1.0 } else { -1.0 }
+    let h_max = if o.h_max > 0.0 { o.h_max.min(span) } else { span }
+
+    // The slope at the start.
+    f(t0, y, mut w.k[0..n])
+    r.evals = 1
+    if !all_finite(w.k[0..n]) {
+        r.status = .NonFinite
+        return r
+    }
+    // The first step size: as asked, or chosen from the slopes.
+    let h = o.h0
+    if h == 0.0 {
+        h = initial_step(f, t0, dir, span, Tableau.order<M>(), y, mut w.k, mut w.y1, o)
+        r.evals += 1
+    }
+    h = h.min(h_max)
+
+    // PI controller, Hairer & Wanner II.4: factor = safety * err^-alpha * err_prev^beta.
+    let q = (Tableau.embedded_order<M>() + 1).to_f64()
+    let beta = 0.4 / q
+    let alpha = 1.0 / q - 0.75 * beta
+    let err_prev = 1e-4
+    let just_rejected = false
+    // Why the last attempt failed.
+    let trouble = Status.StepTooSmall
+    let t = t0
+    // Each round is one attempt at a step.
+    while r.accepted + r.rejected < o.max_steps {
+        // Do not step past the end.
+        let left = (t1 - t).abs()
+        let last = h >= left * (1.0 - 1e-14)
+        if last { h = left }
+        // Give up if the step is lost in the rounding of t.
+        if !last && h <= least_step(t) {
+            r.status = trouble
+            return r
+        }
+        // Try the step, and estimate its error.
+        attempt<M>(f, t, dir * h, y, mut w.k, mut w.y1, mut w.error)
+        r.evals += s - 1
+        let err = error_norm<M>(h, y, w.y1, w.error, w.k, o)
+        // A non-finite stage makes `err` NaN or infinite, which fails this test.
+        if err <= 1.0 {
+            // The step is good: go on to the new state.
+            t = if last { t1 } else { t + dir * h }
+            for j in 0..n { y[j] = w.y1[j] }
+            r.accepted += 1
+            r.t = t
+            if last { return r }
+            // The slope there, for the next step.
+            if Tableau.fsal<M>() {
+                for j in 0..n { w.k[j] = w.k[(s - 1) * n + j] }
+            } else {
+                f(t, y, mut w.k[0..n])
+                r.evals += 1
+            }
+            // Choose the next step size from this error and the last one.
+            let e = err.max(1e-10)
+            let grow = (0.9 * e.pow(-alpha) * err_prev.pow(beta)).clamp(0.2, 10.0)
+            if just_rejected { grow = grow.min(1.0) }
+            h = (h * grow).min(h_max)
+            err_prev = e.max(1e-4)
+            just_rejected = false
+            trouble = .StepTooSmall
+        } else {
+            // Too large an error: try again with a shorter step.
+            r.rejected += 1
+            h *= if err.is_finite() { (0.9 * err.pow(-1.0 / q)).max(0.2) } else { 0.1 }
+            trouble = why_failed(false, err.is_finite())
+            just_rejected = true
+        }
+    }
+    r.status = .MaxSteps
+    r
+}

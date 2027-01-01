@@ -1,0 +1,26 @@
+namespace bde
+
+/// `y' = -y`, for many states, with a pattern that has every entry.
+@derive(Copy)
+priv struct Wide { n: u64 }
+impl Problem for Wide {
+    fn size(p: Wide) -> u64 { p.n }
+    fn rhs(mut p: Wide, t: f64, y: [f64], mut out: [f64]) { for i in 0..p.n { out[i] = -y[i] } }
+}
+
+test "the LU is planned when a method first needs it, and once for a batch" {
+    let p = Wide { n: 20 }
+    let w = Stiff.new(p)
+    let y = Vec.filled(20, 1.0f64)
+    for method in EXPLICIT { assert integrate(method, mut p, mut y, 0.0, 1.0, Options {}, mut w, mut Saves.none()).status == .Success }
+    w.ready(.Tsit5)
+    assert w.linear.w.len() == 0
+    provide { std.tasks.PoolTasks } {
+        let some = solve_batch(.Tsit5, 3, { _ => (Wide { n: 20 }, Vec.filled(20, 1.0f64)) }, 0.0, 1.0, Options {}, mut w, [])
+        assert some.len() == 3 && w.linear.w.len() == 0
+        // Threads copy the plan, so it has to be there before.
+        some = solve_batch(.Bdf, 3, { _ => (Wide { n: 20 }, Vec.filled(20, 1.0f64)) }, 0.0, 1.0, Options {}, mut w, [])
+        assert some[2].report.status == .Success && w.linear.w.len() == 400
+    }
+    assert integrate(.Bdf, mut p, mut y, 0.0, 1.0, Options {}, mut Stiff.new(p), mut Saves.none()).status == .Success
+}

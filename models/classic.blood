@@ -1,0 +1,124 @@
+/// Well-known stiff test problems.
+namespace models
+
+/// The chemistry of H. H. Robertson (1966): three species, rates from 0.04 to 3e7.
+@derive(Copy)
+pub struct Robertson {}
+pub fn Robertson.start(p: Robertson) -> Vec<f64> { [1.0, 0.0, 0.0] }
+
+impl bde.Problem for Robertson {
+    fn size(p: Robertson) -> u64 { 3 }
+    fn autonomous(p: Robertson) -> bool { true }
+    fn rhs(mut p: Robertson, t: f64, y: [f64], mut out: [f64]) {
+        let a = 0.04 * y[0] - 1e4 * y[1] * y[2]
+        let b = 3e7 * y[1] * y[1]
+        out[0] = -a
+        out[1] = a - b
+        out[2] = b
+    }
+    fn jacobian(mut p: Robertson, t: f64, y: [f64], mut out: [f64]) -> bool {
+        let (c, d) = (1e4 * y[2], 1e4 * y[1])
+        let e = 6e7 * y[1]
+        // Column by column: the derivatives by y[0], then y[1], then y[2].
+        out[0] = -0.04
+        out[1] = 0.04
+        out[2] = 0.0
+        out[3] = c
+        out[4] = -c - e
+        out[5] = e
+        out[6] = d
+        out[7] = -d
+        out[8] = 0.0
+        true
+    }
+}
+
+/// The Brusselator with diffusion on a periodic grid of `side` by `side` points: two states per point.
+@derive(Copy)
+pub struct Brusselator { side: u64, spread: f64 }
+
+/// Diffusion `0.01 (side - 1)^2`: the finer the grid, the stiffer.
+pub fn Brusselator.new(side: u64) -> Brusselator {
+    let m = (side - 1).to_f64()
+    Brusselator { side, spread: 0.01 * m * m }
+}
+
+pub fn Brusselator.start(p: Brusselator) -> Vec<f64> {
+    let y = Vec.with_capacity<f64>(p.size())
+    for i in 0..p.side {
+        for j in 0..p.side {
+            // The position of the point, from 0 to 1.
+            let a = i.to_f64() / (p.side - 1).to_f64()
+            let b = j.to_f64() / (p.side - 1).to_f64()
+            y.push(22.0 * (b * (1.0 - b)).pow(1.5))
+            y.push(27.0 * (a * (1.0 - a)).pow(1.5))
+        }
+    }
+    y
+}
+
+/// The first states of the four neighbours of point `(i, j)`.
+@inline(always) @overflow(wrap)
+priv fn around(p: Brusselator, i: u64, j: u64) -> (u64, u64, u64, u64) {
+    let m = p.side
+    let up = if i == 0 { m - 1 } else { i - 1 }
+    let down = if i + 1 == m { 0 } else { i + 1 }
+    let left = if j == 0 { m - 1 } else { j - 1 }
+    let right = if j + 1 == m { 0 } else { j + 1 }
+    (2 * (up * m + j), 2 * (down * m + j), 2 * (i * m + left), 2 * (i * m + right))
+}
+
+impl bde.Problem for Brusselator {
+    fn size(p: Brusselator) -> u64 { 2 * p.side * p.side }
+    fn autonomous(p: Brusselator) -> bool { true }
+    @overflow(wrap)
+    fn rhs(mut p: Brusselator, t: f64, y: [f64], mut out: [f64]) {
+        for i in 0..p.side {
+            for j in 0..p.side {
+                let k = 2 * (i * p.side + j)
+                // The neighbours, the two states here, and how fast they react.
+                let (a, b, c, d) = around(p, i, j)
+                let (u, v) = (y[k], y[k + 1])
+                let r = u * u * v
+                // Reaction plus diffusion.
+                out[k] = 1.0 + r - 4.4 * u + p.spread * (y[a] + y[b] + y[c] + y[d] - 4.0 * u)
+                out[k + 1] = 3.4 * u - r + p.spread * (y[a + 1] + y[b + 1] + y[c + 1] + y[d + 1] - 4.0 * v)
+            }
+        }
+    }
+    /// By columns: the state itself, the other state of the point, and the four neighbours.
+    fn pattern(p: Brusselator) -> bde.Pattern {
+        let starts: Vec<u64> = [0]
+        let rows = Vec.with_capacity<u64>(6 * p.size())
+        for i in 0..p.side {
+            for j in 0..p.side {
+                let k = 2 * (i * p.side + j)
+                let (a, b, c, d) = around(p, i, j)
+                for s in 0u64..2 {
+                    rows.push(k + s)
+                    rows.push(k + 1 - s)
+                    for x in [a, b, c, d] { rows.push(x + s) }
+                    starts.push(rows.len())
+                }
+            }
+        }
+        bde.Pattern { starts, rows }
+    }
+    @overflow(wrap)
+    fn jacobian(mut p: Brusselator, t: f64, y: [f64], mut out: [f64]) -> bool {
+        // Twelve entries for each point, six for each of its states.
+        for k in 0..p.side * p.side {
+            let (u, v) = (y[2 * k], y[2 * k + 1])
+            let e = 12 * k
+            out[e] = 2.0 * u * v - 4.4 - 4.0 * p.spread
+            out[e + 1] = 3.4 - 2.0 * u * v
+            out[e + 6] = -u * u - 4.0 * p.spread
+            out[e + 7] = u * u
+            for x in 2u64..6 {
+                out[e + x] = p.spread
+                out[e + 6 + x] = p.spread
+            }
+        }
+        true
+    }
+}

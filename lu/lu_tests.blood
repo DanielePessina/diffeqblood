@@ -1,0 +1,361 @@
+namespace lu.lu_tests
+
+/// A sparse matrix made from a seed: about `per` entries a column, and `strong` on the diagonal.
+priv struct Made { starts: Vec<u64>, rows: Vec<u64>, vals: Vec<f64> }
+priv fn random(n: u64, per: u64, strong: f64, seed: u64) -> Made {
+    let m = Made { starts: [0], rows: [], vals: [] }
+    let state = seed
+    for j in 0..n {
+        let has = Vec.filled(n, false)
+        has[j] = true
+        for _ in 0..per {
+            state = next(state)
+            has[(state >> 20) % n] = true
+        }
+        for i in 0..n {
+            if !has[i] { continue }
+            state = next(state)
+            m.rows.push(i)
+            m.vals.push(((state >> 12) % 2001).to_f64() / 1000.0 - 1.0 + (if i == j { strong } else { 0.0 }))
+        }
+        m.starts.push(m.rows.len())
+    }
+    m
+}
+@overflow(wrap)
+priv fn next(x: u64) -> u64 { x * 6364136223846793005 + 1442695040888963407 }
+
+/// Largest entry of `b - A x`, for the `x` that the factors give.
+priv fn residual(n: u64, m: Made, order: [u64]) -> f64 {
+    let p = lu.plan(n, m.starts, m.rows, order)
+    let f = lu.Factors.new(p)
+    // Twice, as the second time meets the numbers of the first.
+    assert f.factor(p, m.vals)
+    assert f.factor(p, m.vals)
+    let b = Vec.filled(n, 0.0f64)
+    for i in 0..n { b[i] = 1.0 + (i % 7).to_f64() }
+    let x = b.clone()
+    f.solve(p, mut x)
+    for j in 0..n { for k in m.starts[j]..m.starts[j + 1] { b[m.rows[k]] -= m.vals[k] * x[j] } }
+    let worst = 0.0f64
+    for e in b { worst = worst.max(e.abs()) }
+    // The transpose: row `j` of it is column `j` of the matrix.
+    let back = Vec.filled(n, 0.0f64)
+    for i in 0..n { back[i] = 1.0 + (i % 7).to_f64() }
+    f.solve_transposed(p, mut back)
+    for j in 0..n {
+        let off = 1.0 + (j % 7).to_f64()
+        for k in m.starts[j]..m.starts[j + 1] { off -= m.vals[k] * back[m.rows[k]] }
+        worst = worst.max(off.abs())
+    }
+    // Many at once: the same right side, times 1, 2, and so on.
+    for sides in [4u64, 8, 16] {
+        let many = Vec.filled(sides * n, 0.0f64)
+        for i in 0..n { for c in 0..sides { many[sides * i + c] = (c + 1).to_f64() * (1.0 + (i % 7).to_f64()) } }
+        f.solve_many(p, sides, mut many)
+        for i in 0..n { for c in 0..sides { worst = worst.max((many[sides * i + c] / (c + 1).to_f64() - x[i]).abs()) } }
+    }
+    worst
+}
+priv fn natural(n: u64) -> Vec<u64> {
+    let o = Vec.new<u64>()
+    for i in 0..n { o.push(i) }
+    o
+}
+
+test "solves sparse matrices of many sizes and densities" {
+    for n in [1u64, 2, 3, 5, 13, 40, 150] {
+        for per in [0u64, 1, 2, 5] {
+            for seed in 1u64..4 {
+                let m = random(n, per, 8.0, seed * 7919 + n)
+                assert residual(n, m, natural(n)) < 1e-11
+            }
+        }
+    }
+}
+
+test "a dense matrix needs swaps and more than one panel" {
+    // With one block, swapping inside the block is ordinary partial pivoting.
+    for n in [31u64, 32, 33, 64, 131, 200] {
+        let m = random(n, 40 * n, 0.0, n)
+        assert m.rows.len() == n * n
+        assert residual(n, m, natural(n)) < 1e-8
+    }
+}
+
+test "any order of elimination gives the solution" {
+    let n: u64 = 90
+    let m = random(n, 3, 8.0, 5)
+    let order = natural(n)
+    let state: u64 = 99
+    for i in 1..n {
+        state = next(state)
+        order.swap(i, (state >> 20) % (i + 1))
+    }
+    assert residual(n, m, order) < 1e-11
+}
+
+test "a singular matrix is refused" {
+    let p = lu.plan(2, [0, 2, 4], [0, 1, 0, 1], [0, 1])
+    let f = lu.Factors.new(p)
+    assert !f.factor(p, [1.0, 2.0, 2.0, 4.0])
+    assert !f.factor(p, [std.f64.NAN, 2.0, 2.0, 4.0])
+}
+
+test "a batch gives what four single factorisations give" {
+    for n in [1u64, 4, 30, 121] {
+        for per in [1u64, 3, 200] {
+            let m = random(n, per, 3.0 * (per + 2).to_f64(), n + per)
+            let p = lu.plan(n, m.starts, m.rows, natural(n))
+            let nz = m.vals.len()
+            let a = Vec.filled(4 * nz, 0.0f64)
+            let b = Vec.filled(4 * n, 0.0f64)
+            // Four different matrices and right sides.
+            for e in 0..nz { for k in 0u64..4 { a[4 * e + k] = m.vals[e] * (1.0 + (k * (e % 5)).to_f64() / 40.0) } }
+            for i in 0..4 * n { b[i] = 1.0 + (i % 11).to_f64() }
+            let x = b.clone()
+            let batch = lu.Batch.new(p)
+            let good = batch.factor(p, a)
+            batch.solve(p, mut x)
+            let single = lu.Factors.new(p)
+            for k in 0u64..4 {
+                assert good[k]
+                let v = Vec.filled(nz, 0.0f64)
+                let y = Vec.filled(n, 0.0f64)
+                for e in 0..nz { v[e] = a[4 * e + k] }
+                for i in 0..n { y[i] = b[4 * i + k] }
+                assert single.factor(p, v)
+                single.solve(p, mut y)
+                for i in 0..n { assert (y[i] - x[4 * i + k]).abs() < 1e-11 }
+            }
+        }
+    }
+}
+
+test "a batch says which matrix is singular" {
+    let p = lu.plan(1, [0, 1], [0], [0])
+    let f = lu.Batch.new(p)
+    assert f.factor(p, [1.0, 0.0, 2.0, 3.0]) == [true, false, true, true]
+}
+
+/// The five-point grid of side `m`. The values do not matter.
+priv fn grid(m: u64) -> Made {
+    let g = Made { starts: [0], rows: [], vals: [] }
+    for i in 0..m {
+        for j in 0..m {
+            if i > 0 { g.rows.push((i - 1) * m + j) }
+            if j > 0 { g.rows.push(i * m + j - 1) }
+            g.rows.push(i * m + j)
+            if j + 1 < m { g.rows.push(i * m + j + 1) }
+            if i + 1 < m { g.rows.push((i + 1) * m + j) }
+            g.starts.push(g.rows.len())
+        }
+    }
+    g
+}
+priv fn is_permutation(n: u64, order: [u64]) -> bool {
+    let sorted = order.to_vec()
+    sorted.sort()
+    sorted == natural(n)
+}
+
+test "minimum degree gives a permutation and little fill on a grid" {
+    let n: u64 = 900
+    let g = grid(30)
+    let order = lu.minimum_degree(n, g.starts, g.rows)
+    assert is_permutation(n, order)
+    assert lu.plan(n, g.starts, g.rows, order).flops() * 3.0 < lu.plan(n, g.starts, g.rows, natural(n)).flops()
+}
+
+test "nested dissection gives a permutation for any pattern" {
+    // Per column 0 (only the diagonal), 1 (in pieces), 3, and so many that the matrix is dense.
+    for n in [1u64, 2, 3, 40, 300, 700] {
+        for per in [0u64, 1, 3, 10 * n] {
+            let m = random(n, std.num.min(per, 2000), 8.0, n + per)
+            let order = lu.nested_dissection(n, m.starts, m.rows)
+            assert is_permutation(n, order)
+            assert order == lu.nested_dissection(n, m.starts, m.rows)
+            assert is_permutation(n, lu.best_order(n, m.starts, m.rows))
+            if per < 10 { assert residual(n, m, order) < 1e-11 }
+        }
+    }
+    // No entries at all, not even on the diagonal, and no columns.
+    for n in [0u64, 1, 500] {
+        let starts = Vec.filled(n + 1, 0u64)
+        assert is_permutation(n, lu.nested_dissection(n, starts, []))
+        assert is_permutation(n, lu.best_order(n, starts, []))
+    }
+}
+
+test "nested dissection handles separate grids and one column that touches all" {
+    // Three grids of side 20 next to each other, then a column with an entry in every row.
+    let g = grid(20)
+    let n: u64 = 1201
+    let starts: Vec<u64> = [0]
+    let rows = Vec.new<u64>()
+    for k in 0u64..3 {
+        for j in 0u64..400 {
+            for e in g.starts[j]..g.starts[j + 1] { rows.push(400 * k + g.rows[e]) }
+            starts.push(rows.len())
+        }
+    }
+    let apart = lu.nested_dissection(1200, starts, rows)
+    assert is_permutation(1200, apart)
+    for i in 0..n { rows.push(i) }
+    starts.push(rows.len())
+    let order = lu.nested_dissection(n, starts, rows)
+    assert is_permutation(n, order)
+    // Eliminated early, that column would fill the whole matrix.
+    assert lu.plan(n, starts, rows, order).flops() < 0.01 * (n * n * n).to_f64()
+}
+
+test "nested dissection needs clearly fewer operations than minimum degree on a large grid" {
+    let n: u64 = 40000
+    let g = grid(200)
+    let order = lu.nested_dissection(n, g.starts, g.rows)
+    let cut = lu.plan(n, g.starts, g.rows, order).flops()
+    let least = lu.plan(n, g.starts, g.rows, lu.minimum_degree(n, g.starts, g.rows)).flops()
+    assert cut < 0.85 * least
+    assert lu.best_order(n, g.starts, g.rows) == order
+}
+
+/// Factors `re + i im` twice, as the second time meets the numbers of the first, and solves.
+priv fn complex_solve(n: u64, m: Made, im: [f64], mut x: [f64], mut x_im: [f64]) {
+    let p = lu.plan(n, m.starts, m.rows, lu.minimum_degree(n, m.starts, m.rows))
+    let f = lu.Complex.new(p)
+    assert f.factor(p, m.vals, im)
+    assert f.factor(p, m.vals, im)
+    f.solve(p, mut x, mut x_im)
+}
+
+/// Largest entry of `b - A x` for a complex matrix with random entries in both parts.
+priv fn complex_residual(n: u64, m: Made) -> f64 {
+    let im = m.vals.clone()
+    im.reverse()
+    let b = Vec.filled(n, 0.0f64)
+    let b_im = b.clone()
+    for i in 0..n {
+        b[i] = 1.0 + (i % 7).to_f64()
+        b_im[i] = 2.0 - (i % 5).to_f64()
+    }
+    let x = b.clone()
+    let x_im = b_im.clone()
+    complex_solve(n, m, im, mut x, mut x_im)
+    for j in 0..n {
+        for k in m.starts[j]..m.starts[j + 1] {
+            b[m.rows[k]] -= m.vals[k] * x[j] - im[k] * x_im[j]
+            b_im[m.rows[k]] -= m.vals[k] * x_im[j] + im[k] * x[j]
+        }
+    }
+    let worst = 0.0f64
+    for i in 0..n { worst = worst.max(b[i].abs()).max(b_im[i].abs()) }
+    // The transpose: row `j` of it is column `j` of the matrix.
+    let p = lu.plan(n, m.starts, m.rows, lu.minimum_degree(n, m.starts, m.rows))
+    let f = lu.Complex.new(p)
+    assert f.factor(p, m.vals, im)
+    for i in 0..n {
+        x[i] = 1.0 + (i % 7).to_f64()
+        x_im[i] = 2.0 - (i % 5).to_f64()
+    }
+    f.solve_transposed(p, mut x, mut x_im)
+    for j in 0..n {
+        let (off, off_im) = (1.0 + (j % 7).to_f64(), 2.0 - (j % 5).to_f64())
+        for k in m.starts[j]..m.starts[j + 1] {
+            off -= m.vals[k] * x[m.rows[k]] - im[k] * x_im[m.rows[k]]
+            off_im -= m.vals[k] * x_im[m.rows[k]] + im[k] * x[m.rows[k]]
+        }
+        worst = worst.max(off.abs()).max(off_im.abs())
+    }
+    worst
+}
+
+test "solves complex matrices, sparse and dense" {
+    for n in [1u64, 2, 3, 5, 13, 40, 150] {
+        for per in [0u64, 1, 2, 5] {
+            for seed in 1u64..4 { assert complex_residual(n, random(n, per, 12.0, seed * 7919 + n)) < 1e-11 }
+        }
+    }
+    // One block: these need swaps, more than one panel, and more than one wide panel.
+    for n in [7u64, 8, 9, 31, 64, 65, 131, 200] { assert complex_residual(n, random(n, 40 * n, 0.0, n)) < 1e-8 }
+}
+
+test "complex factors of a real matrix give the solution of real factors" {
+    for n in [1u64, 30, 121] {
+        for per in [1u64, 3, 200] {
+            let m = random(n, per, 3.0 * (per + 2).to_f64(), n + per)
+            let p = lu.plan(n, m.starts, m.rows, natural(n))
+            let x = Vec.filled(n, 0.0f64)
+            for i in 0..n { x[i] = 1.0 + (i % 11).to_f64() }
+            let y = x.clone()
+            let real = lu.Factors.new(p)
+            assert real.factor(p, m.vals)
+            real.solve(p, mut y)
+            // The imaginary part of the right side is twice the real part.
+            let x_im = x.clone()
+            for i in 0..n { x_im[i] *= 2.0 }
+            complex_solve(n, m, Vec.filled(m.vals.len(), 0.0f64), mut x, mut x_im)
+            for i in 0..n {
+                assert (x[i] - y[i]).abs() < 1e-11
+                assert (x_im[i] - 2.0 * y[i]).abs() < 1e-11
+            }
+        }
+    }
+}
+
+test "a singular complex matrix is refused, an imaginary pivot is not" {
+    let p = lu.plan(2, [0, 2, 4], [0, 1, 0, 1], [0, 1])
+    let f = lu.Complex.new(p)
+    // The second row is i times the first.
+    assert !f.factor(p, [1.0, 0.0, 2.0, 0.0], [0.0, 1.0, 0.0, 2.0])
+    assert !f.factor(p, [1.0, 0.0, 0.0, 1.0], [std.f64.NAN, 0.0, 0.0, 0.0])
+    assert f.factor(p, [0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0])
+}
+
+/// What a library does with `Dense`, in the simplest way.
+priv fn plain_library(what: lu.Dense, block: [f64], mut out: [f64]) -> bool {
+    match what {
+        .Eliminate(w, r) => {
+            let (above, below, places) = (w * w, w * (w + r), w * (w + r) + r * w)
+            for k in 0..w {
+                // The pivot, and the swap of whole rows.
+                let best = k
+                for i in k + 1..w { if out[k * w + i].abs() > out[k * w + best].abs() { best = i } }
+                out[places + k] = best.to_f64()
+                for j in 0..w { out.swap(j * w + k, j * w + best) }
+                for j in 0..r { out.swap(above + k * r + j, above + best * r + j) }
+                // The rows of the square, then those below it.
+                for i in k + 1..w {
+                    let by = out[k * w + i] / out[k * w + k]
+                    out[k * w + i] = by
+                    for j in k + 1..w { out[j * w + i] -= by * out[j * w + k] }
+                    for j in 0..r { out[above + i * r + j] -= by * out[above + k * r + j] }
+                }
+                for i in 0..r {
+                    let by = out[below + i * w + k] / out[k * w + k]
+                    out[below + i * w + k] = by
+                    for j in k + 1..w { out[below + i * w + j] -= by * out[j * w + k] }
+                }
+            }
+        }
+        .Subtract(w, r) => {
+            for i in 0..r { for j in 0..r { for k in 0..w { out[i * r + j] -= block[w * (w + r) + i * w + k] * block[w * w + k * r + j] } } }
+        }
+    }
+    true
+}
+
+test "a library for the large blocks gives the same solution" {
+    for n in [1u64, 5, 7, 40, 121] {
+        for per in [2u64, 5, 200] {
+            let m = random(n, per, 3.0, 3 * n + per)
+            let p = lu.plan(n, m.starts, m.rows, natural(n))
+            let (own, other) = (lu.Factors.new(p), lu.Factors.new(p))
+            assert own.factor(p, m.vals) && other.factor_with(p, m.vals, 1, plain_library)
+            let a = Vec.from_fn(n, { i => 1.0 + i.to_f64() })
+            let b = a.clone()
+            own.solve(p, mut a)
+            other.solve(p, mut b)
+            for i in 0..n { assert (a[i] - b[i]).abs() <= 1e-7 * (1.0 + a[i].abs()) }
+        }
+    }
+}

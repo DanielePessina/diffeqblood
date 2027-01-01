@@ -1,0 +1,137 @@
+namespace models
+
+/// The model's own Jacobian against differences of its derivative.
+priv fn check_jacobian<P: bde.Problem>(mut p: P, y: [f64]) {
+    let n = y.len()
+    let g = p.pattern()
+    let jac = Vec.filled(g.rows.len(), 0.0f64)
+    assert p.jacobian(0.0, y, mut jac)
+    let x = y.to_vec()
+    let up = Vec.filled(n, 0.0f64)
+    let down = Vec.filled(n, 0.0f64)
+    for j in 0..n {
+        let d = 1e-5 * (1.0 + y[j].abs())
+        x[j] = y[j] + d
+        p.rhs(0.0, x, mut up)
+        x[j] = y[j] - d
+        p.rhs(0.0, x, mut down)
+        x[j] = y[j]
+        for e in g.starts[j]..g.starts[j + 1] {
+            let i = g.rows[e]
+            let slope = (up[i] - down[i]) / (2.0 * d)
+            assert (slope - jac[e]).abs() < 1e-6 * (1.0 + slope.abs())
+            up[i] = down[i]
+        }
+        // Nothing depends on `y[j]` outside of the pattern.
+        for i in 0..n { assert up[i] == down[i] }
+    }
+}
+
+/// The second derivatives against differences: a step along `k` changes `jacobian` by `curve` and `by_parameters` by `curve_by_parameters`.
+/// Only for models whose two patterns are the same as those of the first derivatives.
+priv fn check_curves<P: bde.Problem>(mut p: P, y: [f64], k: [f64]) {
+    let d = 1e-4
+    let up = y.to_vec()
+    let down = y.to_vec()
+    for i in 0..y.len() {
+        up[i] += d * k[i]
+        down[i] -= d * k[i]
+    }
+    let nz = p.pattern().rows.len()
+    let a = Vec.filled(nz, 0.0f64)
+    let b = Vec.filled(nz, 0.0f64)
+    let c = Vec.filled(nz, 0.0f64)
+    assert p.jacobian(0.0, up, mut a) && p.jacobian(0.0, down, mut b) && p.curve(0.0, y, k, 0.0, mut c)
+    for e in 0..nz { assert ((a[e] - b[e]) / (2.0 * d) - c[e]).abs() < 1e-8 }
+    let np = p.parameter_pattern().rows.len()
+    let a = Vec.filled(np, 0.0f64)
+    let b = Vec.filled(np, 0.0f64)
+    let c = Vec.filled(np, 0.0f64)
+    assert p.by_parameters(0.0, up, mut a) && p.by_parameters(0.0, down, mut b) && p.curve_by_parameters(0.0, y, k, 0.0, mut c)
+    for e in 0..np { assert ((a[e] - b[e]) / (2.0 * d) - c[e]).abs() < 1e-8 }
+}
+
+const SMALL: str = "begin parameters\n 1 k 0.5 # Constant\n 2 k2 k*4 # ConstantExpression\nend parameters\nbegin species\n 1 A() 3\n 2 B() k2+1\n 3 C() 0\n 4 $$D() 7\nend species\nbegin reactions\n 1 1,2 3 k # bind\n 2 3 1,2 2*k2 #x\n 3 1,1 2 k\n 4 0 1 0.25\n 5 3,4 4 k2\nend reactions\n"
+
+test "a small network, by hand" {
+    let w = Network.read(SMALL)?
+    assert w.start() == [3.0, 3.0, 0.0, 7.0]
+    let y: Vec<f64> = [3.0, 5.0, 2.0, 7.0]
+    let out = Vec.filled(4u64, 0.0f64)
+    w.rhs(0.0, y, mut out)
+    // Rates: 7.5, 8, 4.5, 0.25, 28. D is held fixed.
+    assert out == [-7.5 + 8.0 - 9.0 + 0.25, -7.5 + 8.0 + 4.5, 7.5 - 8.0 - 28.0, 0.0]
+    check_jacobian(mut w, y)
+    check_curves(mut w, y, [0.3, -1.1, 0.7, 0.4])
+}
+
+test "Jacobians of the classic problems" {
+    let r = Robertson {}
+    check_jacobian(mut r, [0.8, 1e-3, 0.2])
+    let b = Brusselator.new(4)
+    let y = b.start()
+    for i in 0..y.len() { y[i] += 0.1 * (i % 5).to_f64() }
+    check_jacobian(mut b, y)
+}
+
+test "the Jacobian of the food web" {
+    let p = FoodWeb.new(5)
+    // Its numbers are of very different size, so near one that is easy to difference.
+    let y = p.start()
+    for i in 0..y.len() { y[i] = 1.0 + 0.1 * (i % 7).to_f64() }
+    check_jacobian(mut p, y)
+}
+
+test "the food web, against SciPy" {
+    // By tools/foodweb_reference.py, where Radau and BDF agree to 4e-9; the published output of idaFoodWeb gives
+    // the corners to four or five digits, and those agree. Prey and predators in the corner (0, 0), at a point near a
+    // wall, and in the corner (1, 1).
+    let times: Vec<f64> = [0.0, 1e-3, 1e-2, 1.0]
+    let exact: Vec<f64> = [
+        10.0, 9.99989999059e4, 1.03182764886e1, 1.03186972836e5, 1.61887610442e2, 1.61889108396e6, 2.40190403276e2, 2.40191505234e6,
+        10.0344599577, 1.00954746778e5, 5.90642815588, 5.96825128011e4, 1.03513446852e1, 1.04166575074e5, 2.63961173133e1, 2.64603038123e5,
+        10.0, 9.99490018061e4, 1.08267818326e1, 1.08221872729e5, 1.97349297615e2, 1.97345633120e6, 2.70720884998e2, 2.70716890400e6,
+    ]
+    for (name, within) in [("bdf", 1e-4f64), ("rodas5p", 1e-5), ("rodas4p", 1e-5), ("kvaerno5", 1e-5), ("radau5", 1e-5)] {
+        let p = FoodWeb.new(20)
+        let w = bde.Stiff.new(p)
+        let y = p.start()
+        let saves = bde.Saves.at(times)
+        let r = bde.integrate(bde.Method.named(name) ?? .Bdf, mut p, mut y, 0.0, 1.0, bde.Options { rtol: 1e-7, atol: 1e-7 }, mut w, mut saves)
+        assert r.status == .Success
+        for (at, point) in [(0u64, 0u64), (1, 27), (2, 399)] {
+            for i in 0u64..8 {
+                let found = saves.states[(i / 2) * 800 + 2 * point + i % 2]
+                assert (found / exact[8 * at + i] - 1.0).abs() < within
+            }
+        }
+    }
+}
+
+/// The largest error of the food web at 20 saved times, as a multiple of the tolerance.
+priv fn foodweb_error(method: bde.Method, exact: [f64], times: [f64], rtol: f64) -> f64 {
+    let p = FoodWeb.new(8)
+    let y = p.start()
+    let w = bde.Stiff.new(p)
+    let saves = bde.Saves.at(times)
+    assert bde.integrate(method, mut p, mut y, 0.0, times[times.len() - 1], bde.Options { rtol, atol: rtol }, mut w, mut saves).status == .Success
+    let most = 0.0f64
+    for i in 0..exact.len() { most = most.max((saves.states[i] - exact[i]).abs() / (rtol * (1.0 + exact[i].abs()))) }
+    most
+}
+
+test "ESDIRK in a DAE solves the constraints of every stage well enough" {
+    let times: Vec<f64> = []
+    for i in 1u64..=20 { times.push(0.0005 * i.to_f64()) }
+    let p = FoodWeb.new(8)
+    let y = p.start()
+    let w = bde.Stiff.new(p)
+    let exact = bde.Saves.at(times)
+    assert bde.integrate(.Radau5, mut p, mut y, 0.0, 0.01, bde.Options { rtol: 1e-10, atol: 1e-10 }, mut w, mut exact).status == .Success
+    // The geometric mean, as single errors differ much. It is higher if the speed of Newton's method is kept from stage to stage.
+    let sum = 0.0f64
+    for method in [bde.Method.Kvaerno3, .Kvaerno4, .Kvaerno5, .KenCarp4, .KenCarp5] { for rtol in [1e-3f64, 3e-4, 1e-4] {
+        sum += foodweb_error(method, exact.states, times, rtol).ln()
+    } }
+    assert (sum / 15.0).exp() < 1.7
+}

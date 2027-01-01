@@ -1,0 +1,126 @@
+/// Many systems of one model at once: other parameters, other starting states, all cores.
+namespace bde
+
+/// One system of a batch after its solve. `y` belongs to `report.t`.
+pub struct Solved { y: Vec<f64>, report: Report, saves: Saves }
+
+/// Solves `count` systems from `t0` to `t1`, and saves their states at `times`. `system(i)` makes the model of
+/// system `i`, with its parameters, and its starting state; it is called once for each system, from any thread.
+/// `w` comes from one of these models. Its plan serves them all, so they must have the same pattern. It is made at the first use, and stays in `w`.
+///
+/// Every system has its own step sizes and its own report, so one that fails does not affect the others. Each
+/// result is that of `integrate` with a new `Stiff`, to the last bit, for any number of threads. Only Rodas5P
+/// differs in the rounding: it may solve four systems at once, see `use_lanes`.
+pub fn solve_batch<P: Problem + std.Storable>(method: Method, count: u64, system: (u64) -> (P, Vec<f64>), t0: f64, t1: f64, o: Options, mut w: Stiff, times: [f64]) -> Vec<Solved> needs { std.tasks.Tasks } { solve_batch_with(use_lanes(method, count, w), method, count, system, t0, t1, o, mut w, times) }
+
+/// The widest full block of the LU that lanes may have, in columns. A single solve goes through larger ones in
+/// parts that fit the cache, or gives them to a library.
+priv const WIDEST: u64 = 100
+
+/// Rodas5P gains from SIMD lanes for ODEs. Small batches go without, so that no core is idle while another one
+/// has four systems. The number of threads must not matter here, or it would change the results. `w` is ready.
+pub fn use_lanes(method: Method, count: u64, w: Stiff) -> bool { method == .Rodas5P && count >= 64 && w.linear.mass.len() == 0 && w.linear.plan.widest() <= WIDEST }
+
+/// As `solve_batch`, with or without lanes. `method` only counts without them.
+fn solve_batch_with<P: Problem + std.Storable>(lanes: bool, method: Method, count: u64, system: (u64) -> (P, Vec<f64>), t0: f64, t1: f64, o: Options, mut w: Stiff, times: [f64]) -> Vec<Solved> needs { std.tasks.Tasks } {
+    // Once for all threads, which only borrow it.
+    w.ready(method)
+    on_threads(lanes, method, count, system, { _, move what, t, y, out => never(what, t, y, mut out) }, t0, t1, o, w, times)
+}
+
+/// As `solve_batch`, for models that are not written in Blood; see `Ask`. The first argument of `ask` is the number
+/// of the system. Only one thread works on a system, so `ask` may write to memory that belongs to that system.
+pub fn solve_batch_outside<P: Problem + std.Storable>(method: Method, count: u64, system: (u64) -> (P, Vec<f64>), ask: (u64, move Ask, f64, [f64], mut [f64]) -> bool, t0: f64, t1: f64, o: Options, mut w: Stiff, times: [f64]) -> Vec<Solved> needs { std.tasks.Tasks } {
+    // Once for all threads, which only borrow it.
+    w.ready(method)
+    on_threads(false, method, count, system, ask, t0, t1, o, w, times)
+}
+
+priv fn on_threads<P: Problem + std.Storable>(lanes: bool, method: Method, count: u64, system: (u64) -> (P, Vec<f64>), ask: (u64, move Ask, f64, [f64], mut [f64]) -> bool, t0: f64, t1: f64, o: Options, w: Stiff, times: [f64]) -> Vec<Solved> needs { std.tasks.Tasks } {
+    // The number of the next system, shared by all threads.
+    let next = std.sync.Atomic.new(0u64)
+    let done = Vec.with_capacity<(u64, Solved)>(count)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<Vec<(u64, Solved)>, std.tasks.NoError>>()
+        for _ in 0..std.num.min(count, std.tasks.Tasks.width()) { workers.push_linear(fork {
+                if lanes { own_in_lanes(count, system, t0, t1, o, w, times, next) } else { one_by_one(method, count, system, ask, t0, t1, o, w, times, next) }
+            }) }
+        while workers.len() > 0 { done.append_move((workers.pop_linear() catch { std.NotFound => break }).join_ok()) }
+        workers.drain_with { move worker => let _ = worker.join_ok() }
+    }
+    in_order(move done)
+}
+
+/// One thread of it. It copies the plan once.
+priv fn one_by_one<P: Problem + std.Storable>(method: Method, count: u64, system: (u64) -> (P, Vec<f64>), ask: (u64, move Ask, f64, [f64], mut [f64]) -> bool, t0: f64, t1: f64, o: Options, w: Stiff, times: [f64], next: std.sync.Atomic<u64>) -> Vec<(u64, Solved)> {
+    work(count, w, { i, own =>
+        // Make the model, use the plan again, and solve.
+        let (p, y) = system(i)
+        own.linear.renew(p)
+        let saves = Saves.at(times)
+        let report = integrate_outside(method, mut p, { move what, t, u, out => ask(i, what, t, u, mut out) }, mut y, t0, t1, o, mut own, mut saves)
+        Solved { y, report, saves }
+    }, next)
+}
+
+/// The same with four systems at once.
+priv fn own_in_lanes<P: Problem + std.Storable>(count: u64, system: (u64) -> (P, Vec<f64>), t0: f64, t1: f64, o: Options, w: Stiff, times: [f64], next: std.sync.Atomic<u64>) -> Vec<(u64, Solved)> {
+    work_in_lanes<Rodas5P, P, (), Solved>(count, { i =>
+        let (p, y) = system(i)
+        Start { p, own: (), y, t0, t1, saves: Saves.at(times) }
+    }, { _, move what, t, y, out => never(what, t, y, mut out) }, { _, move _, move solved => solved }, o, w, next)
+}
+
+/// One system of a batch before its solve: the model, its first state, from when to when, and what to save. `own` is what `ask` needs of it.
+pub struct Start<P, Q> { p: P, own: Q, y: Vec<f64>, t0: f64, t1: f64, saves: Saves }
+
+/// A batch with Rodas5P, four systems at once on each core. Each has its own times. `w` is ready, and no system records its steps: see `use_lanes`.
+/// `ask` answers for a system with its `own`. `finish(i, own, solved)` gets each system as soon as it is done, on the thread that solved it, and
+/// returns what is kept of it.
+pub fn solve_in_lanes<P: Problem + std.Storable, Q: std.Storable, T: std.Portable>(count: u64, start: (u64) -> Start<P, Q>, ask: (mut Q, move Ask, f64, [f64], mut [f64]) -> bool, finish: (u64, move Q, move Solved) -> T, o: Options, w: Stiff) -> Vec<T> needs { std.tasks.Tasks } {
+    // The number of the next system, shared by all threads.
+    let next = std.sync.Atomic.new(0u64)
+    let done = Vec.with_capacity<(u64, T)>(count)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<Vec<(u64, T)>, std.tasks.NoError>>()
+        for _ in 0..std.num.min(count, std.tasks.Tasks.width()) { workers.push_linear(fork { work_in_lanes<Rodas5P, P, Q, T>(count, start, ask, finish, o, w, next) }) }
+        while workers.len() > 0 { done.append_move((workers.pop_linear() catch { std.NotFound => break }).join_ok()) }
+        workers.drain_with { move worker => let _ = worker.join_ok() }
+    }
+    in_order(move done)
+}
+
+/// Puts `one(i, own)` for each `i` below `count` in a list, in this order. Each thread has a copy `own` of `w`, and takes the next number until
+/// there are none left.
+pub fn on_all_cores<T: std.Portable>(count: u64, w: Stiff, one: (u64, mut Stiff) -> T from {}) -> Vec<T> needs { std.tasks.Tasks } {
+    // The number of the next system, shared by all threads.
+    let next = std.sync.Atomic.new(0u64)
+    let done = Vec.with_capacity<(u64, T)>(count)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<Vec<(u64, T)>, std.tasks.NoError>>()
+        for _ in 0..std.num.min(count, std.tasks.Tasks.width()) { workers.push_linear(fork { work(count, w, one, next) }) }
+        while workers.len() > 0 { done.append_move((workers.pop_linear() catch { std.NotFound => break }).join_ok()) }
+        workers.drain_with { move worker => let _ = worker.join_ok() }
+    }
+    in_order(move done)
+}
+
+/// One thread of it.
+priv fn work<T: std.Portable>(count: u64, w: Stiff, one: (u64, mut Stiff) -> T from {}, next: std.sync.Atomic<u64>) -> Vec<(u64, T)> {
+    let own = w.clone()
+    let done = Vec.new<(u64, T)>()
+    let i = next.fetch_add(1, .Relaxed)
+    while i < count {
+        done.push((i, one(i, mut own)))
+        i = next.fetch_add(1, .Relaxed)
+    }
+    done
+}
+
+/// The results of all threads, in the order of their numbers.
+priv fn in_order<T: std.Portable>(move done: Vec<(u64, T)>) -> Vec<T> {
+    done.sort_by({ a, b => a.0.cmp(b.0) })
+    let all = Vec.with_capacity<T>(done.len())
+    for (_, one) in move done { all.push(move one) }
+    all
+}

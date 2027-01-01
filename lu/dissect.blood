@@ -1,0 +1,417 @@
+/// An order of elimination by nested dissection: a few columns, the separator, cut the graph in two
+/// parts. They go last, and each part is cut again. Eliminating one part never touches the other.
+///
+/// A. George, SIAM Journal on Numerical Analysis 10 (1973), 345. The separators are found on several
+/// levels, as in G. Karypis and V. Kumar, SIAM Journal on Scientific Computing 20 (1998), 359: shrink
+/// the graph by joining pairs of vertices, cut the small graph, and improve the cut on the way back.
+namespace lu
+
+/// Parts of at most this many columns are not cut again.
+const SMALL: u64 = 100
+/// The graph is shrunk to about this many vertices.
+const COARSE: u64 = 40
+/// Cuts of the small graph to choose from.
+const TRIES: u64 = 4
+/// Times the whole graph is cut to choose the best; its parts half as often, and so on.
+const CUTS: u64 = 8
+/// Moves in a row without a better cut before giving up.
+const PATIENCE: u64 = 50
+/// Parts may differ by this share of the whole. Much freedom here gives smaller separators.
+const UNEVEN: f64 = 0.5
+/// The third side of a cut, next to 0 and 1.
+const SEPARATOR: u64 = 2
+
+/// The neighbours of `v` are `near[at[v]..at[v + 1]]`. `size[v]` is the number of columns that `v` stands
+/// for, and `link[e]` the number of entries of the matrix behind edge `e`.
+priv struct Graph { at: Vec<u64>, near: Vec<u64>, link: Vec<u64>, size: Vec<u64> }
+
+priv fn Graph.len(g: Graph) -> u64 { g.size.len() }
+priv fn Graph.weight(g: Graph) -> u64 {
+    let sum: u64 = 0
+    for s in g.size { sum += s }
+    sum
+}
+
+/// Joins the vertices with the same `to`, which numbers the new vertices from 0 to `count - 1`.
+priv fn Graph.joined(g: Graph, to: [u64], count: u64) -> Graph {
+    let n = g.len()
+    let small = Graph { at: [0], near: Vec.with_capacity<u64>(g.near.len()), link: Vec.with_capacity<u64>(g.near.len()), size: Vec.filled(count, 0u64) }
+    // The members of each new vertex, as a list.
+    let head = Vec.filled(count, NONE)
+    let next = Vec.filled(n, NONE)
+    for v in 0..n {
+        small.size[to[v]] += g.size[v]
+        next[v] = head[to[v]]
+        head[to[v]] = v
+    }
+    // Where the edge from `c` to another new vertex is, if it is there already.
+    let edge = Vec.filled(count, NONE)
+    // Collect the edges of the members, and add up those to the same vertex.
+    for c in 0..count {
+        let begin = small.near.len()
+        let v = head[c]
+        while v != NONE {
+            for e in g.at[v]..g.at[v + 1] {
+                let d = to[g.near[e]]
+                if d == c { continue }
+                if edge[d] != NONE && edge[d] >= begin {
+                    small.link[edge[d]] += g.link[e]
+                } else {
+                    edge[d] = small.near.len()
+                    small.near.push(d)
+                    small.link.push(g.link[e])
+                }
+            }
+            v = next[v]
+        }
+        small.at.push(small.near.len())
+    }
+    small
+}
+
+/// Numbers the columns so that those with the same neighbours, counting themselves, get the same number.
+/// C. Ashcraft, SIAM Journal on Scientific Computing 16 (1995), 1404.
+priv fn equal_columns(g: Graph) -> (Vec<u64>, u64) {
+    let n = g.len()
+    let to = Vec.filled(n, NONE)
+    let sum = Vec.filled(n, 0u64)
+    // Equal columns have equal sums, which is quick to compare.
+    for v in 0..n {
+        sum[v] = v
+        for e in g.at[v]..g.at[v + 1] { sum[v] += g.near[e] }
+    }
+    let seen = Vec.filled(n, NONE)
+    let count: u64 = 0
+    // Compare each column with its neighbours.
+    for v in 0..n {
+        if to[v] != NONE { continue }
+        to[v] = count
+        seen[v] = v
+        for e in g.at[v]..g.at[v + 1] { seen[g.near[e]] = v }
+        // Equal columns are neighbours of each other.
+        for e in g.at[v]..g.at[v + 1] {
+            let u = g.near[e]
+            if to[u] != NONE || sum[u] != sum[v] || g.at[u + 1] - g.at[u] != g.at[v + 1] - g.at[v] { continue }
+            let same = true
+            for k in g.at[u]..g.at[u + 1] { if seen[g.near[k]] != v { same = false } }
+            if same { to[u] = count }
+        }
+        count += 1
+    }
+    (to, count)
+}
+
+/// Pairs each vertex with the neighbour it shares the most entries with, in random order. Returns the
+/// numbers of the pairs, and how many there are.
+priv fn pairs(g: Graph, mut dice: std.rand.Rng) -> (Vec<u64>, u64) {
+    let n = g.len()
+    // Heavier vertices than this would leave little choice for the cut.
+    let most = 3 * g.weight() / (2 * COARSE) + 1
+    // Visit the vertices in random order.
+    let turn = [v for v in 0..n]
+    dice.shuffle(mut turn)
+    let mate = Vec.filled(n, NONE)
+    // Give each vertex the best partner that is still free.
+    for v in turn {
+        if mate[v] != NONE { continue }
+        let best: u64 = 0
+        // A vertex that finds no partner is its own for now.
+        mate[v] = v
+        for e in g.at[v]..g.at[v + 1] {
+            let u = g.near[e]
+            if mate[u] == NONE && g.link[e] > best && g.size[u] + g.size[v] <= most {
+                mate[v] = u
+                best = g.link[e]
+            }
+        }
+        mate[mate[v]] = v
+    }
+    // Around a vertex with many neighbours most stay alone. Those are paired with each other.
+    for v in turn {
+        let alone = NONE
+        for e in g.at[v]..g.at[v + 1] { alone = pair_up(g, g.near[e], alone, most, mut mate) }
+    }
+    // So are vertices without neighbours.
+    let alone = NONE
+    for v in 0..n { if g.at[v] == g.at[v + 1] { alone = pair_up(g, v, alone, most, mut mate) } }
+
+    // Numbered in the old order, which keeps neighbours close in memory.
+    let to = Vec.filled(n, 0u64)
+    let count: u64 = 0
+    for v in 0..n {
+        if mate[v] < v {
+            to[v] = to[mate[v]]
+        } else {
+            to[v] = count
+            count += 1
+        }
+    }
+    (to, count)
+}
+
+/// Pairs `v` with `other` if both are alone. Returns the vertex that waits for a partner now, or `NONE`.
+priv fn pair_up(g: Graph, v: u64, other: u64, most: u64, mut mate: [u64]) -> u64 {
+    if mate[v] != v { return other }
+    if other == NONE || g.size[v] + g.size[other] > most { return v }
+    mate[v] = other
+    mate[other] = v
+    NONE
+}
+
+/// `side[v]` is 0, 1 or `SEPARATOR`; `weight` counts the columns of each. No edge joins side 0 to side 1.
+priv struct Cut { side: Vec<u64>, weight: Vec<u64> }
+
+priv fn Cut.put(mut c: Cut, g: Graph, v: u64, s: u64) {
+    c.weight[c.side[v]] -= g.size[v]
+    c.weight[s] += g.size[v]
+    c.side[v] = s
+}
+
+/// The difference between the two parts, as a share of the whole.
+priv fn Cut.uneven(c: Cut) -> f64 {
+    let (a, b) = (c.weight[0].to_f64(), c.weight[1].to_f64())
+    (a - b).abs() / (a + b + c.weight[2].to_f64())
+}
+
+/// Small is good: few columns in the separator, and two parts of about the same size.
+priv fn Cut.cost(c: Cut) -> f64 {
+    let uneven = c.uneven()
+    // Too uneven a cut is worse than any other.
+    if uneven > UNEVEN { 1e18 * uneven } else { (c.weight[2].to_f64() + 0.01) * (1.0 + 0.5 * uneven) }
+}
+
+/// Moving `v` to side `s` pulls in its neighbours on the other side. How much smaller that makes the
+/// separator, and `v` in the low 32 bits, so that the largest number is the best move.
+@inline
+priv fn move_of(g: Graph, pull: [u64], v: u64, s: u64) -> i64 {
+    (g.size[v].to_i64() - pull[2 * v + 1 - s].to_i64()) * 4294967296 + v.to_i64()
+}
+
+/// Counts the neighbours of `v`, new in the separator, and offers its two moves.
+priv fn Cut.enter(c: Cut, g: Graph, v: u64, mut pull: [u64], mut moves: [std.BinaryHeap<i64>; 2]) {
+    pull[2 * v] = 0
+    pull[2 * v + 1] = 0
+    for e in g.at[v]..g.at[v + 1] {
+        let u = g.near[e]
+        if c.side[u] != SEPARATOR { pull[2 * v + c.side[u]] += g.size[u] }
+    }
+    for s in 0u64..2 { moves[s].push(move_of(g, pull, v, s)) }
+}
+
+/// Improves a cut by moving vertices out of the separator, which pulls their neighbours on the other side
+/// into it. The best move is made even if it is a bad one, and in the end the best cut on the way is kept.
+/// C. M. Fiduccia and R. M. Mattheyses, 19th Design Automation Conference (1982), 175; for separators,
+/// C. Ashcraft and J. W. H. Liu, SIAM Journal on Matrix Analysis and Applications 19 (1998), 325.
+priv fn Cut.improve(mut c: Cut, g: Graph) {
+    let n = g.len()
+    // For `v` in the separator: `pull[2 * v + s]` columns of side `s` are its neighbours.
+    let pull = Vec.filled(2 * n, 0u64)
+    while true {
+        // Moves to side 0 and to side 1, the best on top. A move that got worse since it was added is put
+        // right when it comes up; one that got better is added again.
+        let moves = [std.BinaryHeap.new<i64>(), std.BinaryHeap.new<i64>()]
+        let moved = Vec.filled(n, false)
+        for v in 0..n { if c.side[v] == SEPARATOR { c.enter(g, v, mut pull, mut moves) } }
+        let before = c.cost()
+        let best = before
+        // Every change of side, to be able to go back.
+        let log = Vec.new<(u64, u64)>()
+        let (keep, waited) = (0u64, 0u64)
+        // Make one move after another, until they no longer help.
+        while waited < std.num.min(PATIENCE, 10 + n / 8) {
+            // The better of the two best moves, but never to a side that is already too heavy.
+            let (v, s, gain) = (NONE, 0u64, std.i64.MIN)
+            for to in 0u64..2 {
+                if c.weight[to] > c.weight[1 - to] && c.uneven() > UNEVEN { continue }
+                // The best move to this side that is still up to date.
+                while moves[to].peek_cloned() is .Some(top) {
+                    let u = (top & 0xffffffff).to_u64()
+                    if c.side[u] == SEPARATOR && !moved[u] {
+                        let now = move_of(g, pull, u, to)
+                        if now == top {
+                            if top >> 32 > gain || top >> 32 == gain && c.weight[to] < c.weight[1 - to] {
+                                v = u
+                                s = to
+                                gain = top >> 32
+                            }
+                            break
+                        }
+                        if now < top {
+                            let _ = moves[to].replace_top(now)
+                            continue
+                        }
+                    }
+                    let _ = moves[to].pop()
+                }
+            }
+            if v == NONE { break }
+            // Move `v` out of the separator.
+            moved[v] = true
+            log.push((v, SEPARATOR))
+            c.put(g, v, s)
+            // Its neighbours on the other side go into the separator.
+            for e in g.at[v]..g.at[v + 1] {
+                let u = g.near[e]
+                if c.side[u] == SEPARATOR {
+                    pull[2 * u + s] += g.size[v]
+                } else if c.side[u] == 1 - s {
+                    log.push((u, 1 - s))
+                    c.put(g, u, SEPARATOR)
+                    c.enter(g, u, mut pull, mut moves)
+                    for k in g.at[u]..g.at[u + 1] {
+                        let x = g.near[k]
+                        if c.side[x] != SEPARATOR { continue }
+                        pull[2 * x + 1 - s] -= g.size[u]
+                        if !moved[x] { moves[s].push(move_of(g, pull, x, s)) }
+                    }
+                }
+            }
+            // Remember the best cut so far.
+            let cost = c.cost()
+            waited += 1
+            if cost < best {
+                best = cost
+                keep = log.len()
+                waited = 0
+            }
+        }
+        // Undo the moves after the best cut.
+        for back in 1..=log.len() - keep {
+            let (v, s) = log[log.len() - back]
+            c.put(g, v, s)
+        }
+        // Not better than before: done.
+        if best >= before { break }
+    }
+}
+
+/// Cuts a small graph: side 0 grows from one vertex until neither side is much larger than the other.
+priv fn grow(g: Graph, start: u64) -> Cut {
+    let n = g.len()
+    let c = Cut { side: Vec.filled(n, 1u64), weight: [0, g.weight(), 0] }
+    for k in 0..n {
+        // One start is enough, unless the graph is in pieces.
+        if c.cost() < 1e17 { break }
+        // Put one vertex of the heavier side in the separator, and improve from there.
+        let v = (start + k) % n
+        if c.side[v] == SEPARATOR || c.weight[c.side[v]] < c.weight[1 - c.side[v]] { continue }
+        c.put(g, v, SEPARATOR)
+        c.improve(g)
+    }
+    c
+}
+
+/// Shrinks the graph, cuts what is left, and improves that cut on the graph itself.
+priv fn cut(g: Graph, mut dice: std.rand.Rng) -> Cut {
+    let n = g.len()
+    if n > COARSE {
+        let (to, count) = pairs(g, mut dice)
+        // Go on only if that made the graph clearly smaller.
+        if 20 * count < 19 * n {
+            let small = cut(g.joined(to, count), mut dice)
+            let c = Cut { side: [small.side[t] for t in to], weight: small.weight.clone() }
+            c.improve(g)
+            return c
+        }
+    }
+    // The graph is small: try a few random starts, and keep the best cut.
+    let best = grow(g, dice.below(n))
+    for _ in 1..TRIES {
+        let c = grow(g, dice.below(n))
+        if c.cost() < best.cost() { best = c }
+    }
+    best
+}
+
+/// The vertices with `side[v] == s` and the edges between them, and their names.
+priv fn Graph.part(g: Graph, side: [u64], s: u64, names: [u64]) -> (Graph, Vec<u64>) {
+    // Number the vertices that are kept.
+    let place = Vec.filled(g.len(), NONE)
+    let kept = [v for v in 0..g.len() if side[v] == s]
+    for k in 0..kept.len() { place[kept[k]] = k }
+    // Copy the edges between them.
+    let part = Graph { at: [0], near: [], link: [], size: [g.size[v] for v in kept] }
+    for v in kept {
+        for e in g.at[v]..g.at[v + 1] {
+            if place[g.near[e]] == NONE { continue }
+            part.near.push(place[g.near[e]])
+            part.link.push(g.link[e])
+        }
+        part.at.push(part.near.len())
+    }
+    (part, [names[v] for v in kept])
+}
+
+/// Adds the names of the vertices to `order`.
+priv fn dissect(g: Graph, names: [u64], times: u64, mut dice: std.rand.Rng, mut order: Vec<u64>) {
+    if g.weight() > SMALL && g.len() > 2 {
+        // Cut the graph a few times, and keep the best cut.
+        let c = cut(g, mut dice)
+        for _ in 1..times {
+            let other = cut(g, mut dice)
+            if other.cost() < c.cost() { c = other }
+        }
+        // Without two parts of some size there is nothing to gain.
+        if c.weight[0] > 0 && c.weight[1] > 0 && c.uneven() <= UNEVEN {
+            // Order both parts in the same way; the separator goes last.
+            for s in 0u64..2 {
+                let (part, its) = g.part(c.side, s, names)
+                dissect(part, its, std.num.max(times / 2, 1), mut dice, mut order)
+            }
+            for v in 0..g.len() { if c.side[v] == SEPARATOR { order.push(names[v]) } }
+            return
+        }
+    }
+    // Not cut: use minimum degree.
+    let near = Vec.with_capacity<Vec<u64>>(g.len())
+    for v in 0..g.len() { near.push([g.near[e] for e in g.at[v]..g.at[v + 1]]) }
+    for v in eliminate_smallest(near, g.size.clone()) { order.push(names[v]) }
+}
+
+/// `order[k]` is the column to eliminate `k`-th. The matrix is given as for `plan`.
+pub fn nested_dissection(n: u64, starts: [u64], rows: [u64]) -> Vec<u64> requires starts.len() == n + 1 {
+    // The graph of the matrix.
+    let g = Graph { at: [0], near: [], link: [], size: Vec.filled(n, 1u64) }
+    for list in neighbours(n, starts, rows) {
+        for x in list {
+            g.near.push(x)
+            g.link.push(1)
+        }
+        g.at.push(g.near.len())
+    }
+    // Treat equal columns as one.
+    let (to, count) = equal_columns(g)
+    let order = Vec.with_capacity<u64>(count)
+    // Always the same seed, so always the same order.
+    let dice = std.rand.Rng { state: 1 }
+    dissect(g.joined(to, count), [v for v in 0..count], CUTS, mut dice, mut order)
+    // Give each column the place of its group.
+    let place = inverse(order)
+    let columns = [(place[to[j]], j) for j in 0..n]
+    columns.sort()
+    [c.1 for c in columns]
+}
+
+/// Multiplications, additions and divisions of a factorisation in this order, without the zeros that
+/// `plan` adds.
+priv fn predicted(n: u64, starts: [u64], rows: [u64], order: [u64]) -> f64 {
+    let a = upper(n, starts, rows, inverse(order))
+    let sum: f64 = 0.0
+    for c in counts(n, a, tree(n, a)) { sum += c.to_f64() * (1.0 + 2.0 * c.to_f64()) }
+    sum
+}
+
+/// The better of minimum degree and nested dissection, by the operations they lead to.
+pub fn best_order(n: u64, starts: [u64], rows: [u64]) -> Vec<u64> requires starts.len() == n + 1 {
+    // In a full matrix, every order is the same work.
+    if rows.len() == n * n { return Vec.from_fn(n, { k => k }) }
+    // Minimum degree, and the work it leads to.
+    let a = minimum_degree(n, starts, rows)
+    let flops = predicted(n, starts, rows, a)
+    // Nested dissection takes some microseconds a column. With so little to do, hundreds of factorisations
+    // would not earn that back.
+    if flops <= 2000.0 * n.to_f64() { return a }
+    // Nested dissection, if that is less work.
+    let b = nested_dissection(n, starts, rows)
+    if predicted(n, starts, rows, b) < flops { b } else { a }
+}

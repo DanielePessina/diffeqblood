@@ -1,0 +1,280 @@
+/// Explicit Runge-Kutta methods with events, saved states and derivatives. For problems that are not stiff: a step only evaluates `f`,
+/// and solves no equations. E. Hairer, S. P. Norsett and G. Wanner, Solving Ordinary Differential Equations I, section II.4;
+/// Ch. Tsitouras, Computers & Mathematics with Applications 62 (2011), 770.
+///
+/// The last stage of these methods is the new state, as for the ESDIRK methods. So both share the polynomial between steps, the tape
+/// and the way back; see `dirk.blood` and `dirk_sens.blood`. `solve` in `solve.blood` is the small loop for a plain solve.
+namespace bde
+
+fn explicit_table<M: Tableau>() -> Table {
+    let stages = Tableau.stages<M>()
+    let k = Table { kind: .Dirk, stages, gamma: 0.0, a: Vec.filled(stages * stages, 0.0f64), middle: [], last: stages - 1 }
+    for i in 0..stages {
+        for j in 0..i { k.a[i * stages + j] = Tableau.a<M>(i * (i - 1) / 2 + j) }
+        k.at.push(Tableau.c<M>(i))
+        k.middle.push(Tableau.middle<M>(i))
+    }
+    Table.trim(mut k)
+    k
+}
+
+/// The columns of a step whose stages are known. With the change `V` of the state of a stage, its slope changes by `K = J V + df/dp`. Puts the columns of
+/// the new state behind it in `w.y1`, and returns their largest error. None: the model does not give its derivatives.
+priv fn Sens.explicit_step<M: Tableau, P: Problem>(mut s: Sens, mut x: Columns, table: Table, mut w: Stiff, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, h: f64, y: [f64], per: [f64]) -> Option<f64> {
+    let (n, size) = (s.n, x.zero.len())
+    for i in 1..table.stages {
+        w.stage_state(table, i, h, y)
+        if !Sens.differentiate(mut s, mut p, ask, mut w.linear, t + table.at[i] * h, w.r) { return .None }
+        sum_up(mut x.guess, y[n..], x.k, Table.before_stage(table, i, h))
+        Sens.slopes(mut s, w.linear, x.guess, mut x.k[i * size..(i + 1) * size])
+    }
+    copy(mut w.y1[n..n + size], x.guess)
+    // The error, estimated as that of the state.
+    let e = Vec.with_capacity<f64>(table.stages)
+    for j in 0..table.stages { e.push(h * Tableau.e<M>(j)) }
+    sum_up(mut x.corr, x.zero, x.k, e)
+    .Some(worst(x.corr, per[n..], n))
+}
+
+/// In a recorded solve, a step times the largest eigenvalue of `J` stays below this. In the left half of a disc of this size, no part of
+/// a solution grows by more than 0.4% in a step.
+///
+/// Why: if a part of the solution fades fast, these methods end up with steps at the edge of where they are stable. The state does not
+/// suffer, as the step size gives way whenever an error grows. But the derivative takes the step sizes as given, so it does grow: by
+/// 1e38 for a decay at rate 900, although it was exact for these steps. Forward, the errors of the columns prevent that.
+priv const CALM: f64 = 1.5
+
+/// An estimate of the largest eigenvalue of `J` by the power method, continued from step to step: `v` turns into the direction that grows fastest when it is
+/// multiplied by `J` again and again. B. P. Sommeijer, L. F. Shampine and J. G. Verwer, Journal of Computational and Applied Mathematics 88 (1998), 315.
+priv struct Fastest { v: Vec<f64>, next: Vec<f64>, rate: f64 }
+
+/// Multiplies by `jac` `rounds` times. The rate is the mean growth.
+fn Fastest.follow(mut q: Fastest, model: Pattern, jac: [f64], rounds: u64) {
+    q.rate = 0.0
+    if model.rows.len() == 0 { return }
+    // A little of every direction, as another one may be the fastest now.
+    for i in 0..q.v.len() { q.v[i] += 1e-3 * (i + 1).to_f64().sin() }
+    let sum = 0.0f64
+    for _ in 0..rounds {
+        std.slice.fill(mut q.next, 0.0)
+        add_jac_times(model, jac, q.v, mut q.next)
+        let (old, new) = (length(q.v), length(q.next))
+        // Nothing grows or fades.
+        if !(new > 0.0) { return }
+        sum += (new / old).ln()
+        for k in 0..q.v.len() { q.v[k] = q.next[k] / new }
+    }
+    q.rate = (sum / rounds.to_f64()).exp()
+}
+
+/// Continues with `J` at `(t, y)`. The tape has already asked for it, so the model has one.
+priv fn Fastest.at<P: Problem>(mut q: Fastest, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut l: Linear, t: f64, y: [f64], rounds: u64) {
+    l.jacobians += 1
+    let _ = jacobian(mut p, ask, t, y, mut l.jac)
+    q.follow(l.model, l.jac, rounds)
+}
+
+priv fn length(x: [f64]) -> f64 {
+    let sum = 0.0f64
+    for v in x { sum += v * v }
+    sum.sqrt()
+}
+
+/// Integrates `y` in place from `t0` to `t1`, in either direction, with a method that estimates its error. If `y` has columns for
+/// sensitivities behind the state, they are solved too.
+pub fn explicit<M: Tableau, P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut y: [f64], t0: f64, t1: f64, o: Options, mut w: Stiff, mut save: Saves) -> Report {
+    let n = w.linear.n
+    let all = y.len()
+    let r = Report { status: .Success, t: t0 }
+    // Refuse bad input, and what these methods cannot do.
+    if n == 0 || !valid(o, n) || !t0.is_finite() || !t1.is_finite() || !all_finite(y) { r.status = .BadInput }
+    if Tableau.embedded_order<M>() == 0 || !Tableau.fsal<M>() { r.status = .NoErrorEstimate }
+    if w.linear.mass.len() > 0 { r.status = .NotForDaes }
+    if r.status != .Success { return r }
+    // Derivatives: forward in columns, if `y` has them, or back over a tape.
+    let tape = save.tape.on
+    let sens = match Sens.ready(p, w.linear, save.tape, all, 1.0) {
+        .Ok(s) => s
+        .Err(status) => { return Report { status, t: t0 } }
+    }
+    // Room for the state and the stages, direction of time, and what watches events and saved times.
+    let s = Tableau.stages<M>()
+    w.fit(all)
+    if w.k.len() < s * n { w.k = Vec.filled(s * n, 0.0) }
+    let columns = Columns.new(if all > n { s } else { 0 }, all - n)
+    let dir = if t1 >= t0 { 1.0 } else { -1.0 }
+    let track = Track.new(mut p, ask, t0, y)
+    track.speeds = Speeds.new(false, t1 - t0, o)
+    track.speeds.along = sens.along.clone()
+    save.tape.clear(p, w.linear, t0, o.rtol)
+    let table = explicit_table<M>()
+    if tape { save.tape.table = table.clone() }
+    // Nothing to solve: only save.
+    if t0 == t1 {
+        let _ = save.tape.start(mut p, ask, mut w.linear, t0, y, false)
+        Track.restart(mut track, mut p, ask, mut save, dir, t0, y, o)
+        return r
+    }
+    // Largest step, and the Jacobians before this solve.
+    let span = (t1 - t0).abs()
+    let h_max = if o.h_max > 0.0 { o.h_max.min(span) } else { span }
+    let before = w.linear.jacobians
+    let c = Vec.with_capacity<f64>(s)
+    let fastest = Fastest { v: Vec.filled(n, 0.0f64), next: Vec.filled(n, 0.0f64), rate: 0.0 }
+    // One over the error allowed in each number of the columns; that of the states is not used.
+    let per = Vec.filled(all, 0.0f64)
+
+    // Constants of the step size control, a PI controller.
+    let q = (Tableau.embedded_order<M>() + 1).to_f64()
+    let beta = 0.4 / q
+    let alpha = 1.0 / q - 0.75 * beta
+    let err_prev = 1e-4f64
+    // Where the solve stands: time and step size.
+    let t = t0
+    let h = 0.0f64
+    // The step with its direction. Blood 0.0.26 does not compile this function if the loop declares it.
+    let signed = 0.0f64
+    let restart = true
+    let rejected = false
+    // Why the last attempt failed.
+    let trouble = Status.StepTooSmall
+    r.status = .MaxSteps
+    // Each round is one attempt at a step.
+    while r.accepted + r.rejected < o.max_steps {
+        // Go to the next stop, such as a dose, or to the end.
+        let stop = p.next_stop(t)
+        let goal = if dir * (stop - t1) < 0.0 && dir * (stop - t) > 0.0 { stop } else { t1 }
+        let left = (goal - t).abs()
+        // Start afresh: at the beginning, and after an event or a stop.
+        if restart {
+            restart = false
+            err_prev = 1e-4
+            // The slope here.
+            rhs(mut p, ask, t, y[0..n], mut w.k[0..n])
+            r.evals += 1
+            if !all_finite(w.k[0..n]) {
+                r.status = .NonFinite
+                break
+            }
+            if (tape || sens.m > 0) && Track.spoiled(mut track, mut save.tape, t) {
+                r.status = .NoDerivative
+                break
+            }
+            if Sens.begin(mut sens, mut p, ask, mut w.linear, mut save.tape, true, t, mut y) is .Some(status) {
+                r.status = status
+                break
+            }
+            // Save this state, if its time was asked for.
+            Track.restart(mut track, mut p, ask, mut save, dir, t, y, o)
+            // A stop at the very start, such as a first dose: answer it, and start again from there.
+            if t == t0 && p.next_stop(t) == t {
+                Track.stop(mut track, mut p, ask, mut save, t, mut y)
+                restart = true
+                continue
+            }
+            // The slopes of the columns, and the first step size.
+            if sens.m > 0 { Sens.slopes(mut sens, w.linear, y[n..], mut columns.k[0..all - n]) }
+            h = o.h0
+            if h == 0.0 {
+                h = initial_step({ tt, yy, out => rhs(mut p, ask, tt, yy, mut out) }, t, dir, left, Tableau.order<M>(), y[0..n], mut w.k, mut w.y1[0..n], o)
+                r.evals += 1
+            }
+            h = h.min(h_max)
+            // Turn to the fastest direction first, and then measure it.
+            if tape {
+                fastest.at(mut p, ask, mut w.linear, t, y[0..n], 10)
+                Fastest.follow(mut fastest, w.linear.model, w.linear.jac, 6)
+            }
+        }
+        if tape { h = h.min(CALM / fastest.rate) }
+        // Do not step past the goal, and avoid a tiny last step.
+        let last = h >= left * (1.0 - 1e-9)
+        let step = if last { left } else if h > 0.5 * left && h < left { 0.5 * left } else { h }
+        // Give up if the step is lost in the rounding of t.
+        if !last && step <= least_step(t) {
+            r.status = trouble
+            break
+        }
+        // Try the step, and estimate its error.
+        signed = dir * step
+        attempt<M>({ tt, yy, out => rhs(mut p, ask, tt, yy, mut out) }, t, signed, y[0..n], mut w.k, mut w.y1[0..n], mut w.r[0..n])
+        r.evals += s - 1
+        let err = error_norm<M>(step, y[0..n], w.y1[0..n], w.r, w.k, o)
+        let t_new = if last { goal } else { t + signed }
+        // Where a state inside the step is needed, that has to be good enough too.
+        if err <= 1.0 && Track.inside(mut track, mut p, ask, save, dir, t, t_new, w.y1, { x, out => within_all(x, signed, table, n, y, w.k, columns.k, mut out) }, { x, which, out => some_within(x, signed, table, y[0..n], w.k, which, mut out) }) {
+            slope_within(LOOK, table, w.zero[0..n], w.k, mut w.r)
+            Track.defect(mut track, mut p, ask, w.linear, t, signed, { x, out => within_all(x, signed, table, n, y, w.k, columns.k, mut out) }, w.r)
+            r.evals += 1
+            err = larger(err, BETWEEN * step * scaled_norm(track.d, y[0..n], w.y1[0..n], o))
+        }
+        // Now the columns, whose error counts too.
+        if err <= 1.0 && sens.m > 0 {
+            Sens.allowed(sens, y[n..], o, mut per[n..])
+            match Sens.explicit_step<M, P>(mut sens, mut columns, table, mut w, mut p, ask, t, signed, y, per) {
+                .None => {
+                    r.status = .NoSensitivities
+                    break
+                }
+                .Some(more) => { err = larger(err, more) }
+            }
+        }
+        // Too large an error: try again with a shorter step.
+        if !(err <= 1.0) {
+            r.rejected += 1
+            rejected = true
+            h = step * if err.is_finite() { (0.9 * err.pow(-1.0 / q)).max(0.2) } else { 0.1 }
+            trouble = why_failed(false, err.is_finite())
+            continue
+        }
+
+        // The step is good. Note it.
+        if tape && !Tape.stages_step(mut save.tape, mut p, ask, mut w, t, t_new, signed, y) {
+            r.status = .NoSensitivities
+            break
+        }
+        if tape { fastest.at(mut p, ask, mut w.linear, t_new, w.y1[0..n], 3) }
+        // Save states, and find the first event in the step, if there is one.
+        r.accepted += 1
+        let (after, at) = Track.step(mut track, mut p, ask, mut save, dir, t, t_new, w.y1, { x, out => within_all(x, signed, table, n, y, w.k, columns.k, mut out) })
+        track.state(w.y1, mut y)
+        if tape && at == t { save.tape.drop_step() }
+        t = at
+        r.t = t
+        // After an event: end the solve, or start afresh from there.
+        if after != .Go {
+            r.events += track.count
+            restart = true
+        }
+        if after == .Stop {
+            r.status = .Stopped
+            break
+        }
+        // At a stop, such as a dose, the model may change the state.
+        if t == goal && goal != t1 {
+            Track.stop(mut track, mut p, ask, mut save, t, mut y)
+            restart = true
+        }
+        // The end is reached.
+        if t == t1 {
+            r.status = .Success
+            break
+        }
+        // The last stage is the new state, so its slope starts the next step.
+        std.slice.copy_within(mut w.k, 0, (s - 1) * n, n)
+        Columns.next(mut columns)
+        // Choose the next step size from this error and the last one.
+        let e = err.max(1e-10)
+        let grow = (0.9 * e.pow(-alpha) * err_prev.pow(beta)).clamp(0.2, 10.0)
+        if rejected { grow = grow.min(1.0) }
+        h = (step * grow).min(h_max)
+        err_prev = e.max(1e-4)
+        rejected = false
+        trouble = .StepTooSmall
+    }
+    // The solve is over. Only now it is known whether the derivatives were lost on the way.
+    r.status = Sens.finish(mut sens, mut p, ask, mut w.linear, mut save.tape, r.status, restart, mut track, t, mut y)
+    if restart { Track.save_after(track, mut save, t, y, o) }
+    r.jacobians = w.linear.jacobians - before
+    r
+}

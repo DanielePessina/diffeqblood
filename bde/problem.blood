@@ -1,0 +1,268 @@
+/// What a stiff solver asks of a model: `M y' = f(t, y)`.
+/// `y` is the state, `f` its equations, and `M` the mass matrix, which is the identity for a plain ODE.
+namespace bde
+
+/// Where a square matrix can have entries: column `j` has the rows `rows[starts[j]..starts[j + 1]]`.
+pub struct Pattern { starts: Vec<u64>, rows: Vec<u64> }
+
+/// Every entry may be there.
+pub fn Pattern.full(n: u64) -> Pattern {
+    let starts = Vec.with_capacity<u64>(n + 1)
+    let rows = Vec.with_capacity<u64>(n * n)
+    for j in 0..n {
+        starts.push(j * n)
+        for i in 0..n { rows.push(i) }
+    }
+    starts.push(n * n)
+    Pattern { starts, rows }
+}
+
+/// Whether every entry may be there, each column from top to bottom.
+fn Pattern.is_full(p: Pattern) -> bool {
+    let n = p.starts.len() - 1
+    if p.rows.len() != n * n { return false }
+    for e in 0..n * n { if p.rows[e] != e % n { return false } }
+    true
+}
+
+/// No entries, in a matrix with `columns` columns.
+pub fn Pattern.empty(columns: u64) -> Pattern { Pattern { starts: Vec.filled(columns + 1, 0u64), rows: [] } }
+
+/// Which way an event function has to cross zero. `Up` is from negative to positive as the solve goes along, also
+/// when it goes back in time.
+@derive(Copy, Eq, Show)
+pub enum Crossing { Up, Down, Both }
+
+/// Only `size` and `rhs` are required. The more a model tells, the less the solver has to find out.
+pub trait Problem {
+    /// The functions of this model are not written in Blood: `integrate_outside` gets one closure that calls them.
+    fn outside() -> bool { false }
+    fn size(p: Self) -> u64;
+    /// Puts `f(t, y)` in `out`.
+    fn rhs(mut p: Self, t: f64, y: [f64], mut out: [f64]);
+    /// About how many additions and multiplications one `rhs` takes, where an `exp` counts as 15 and a division as 5. BDF then knows whether an
+    /// `rhs` is cheaper than a product by the Jacobian: see turns.blood. None: the model does not say.
+    fn work(p: Self) -> Option<f64> { .None }
+    /// Which states each equation reads. It must hold for every `t` and `y`, and cover the mass matrix.
+    fn pattern(p: Self) -> Pattern { Pattern.full(p.size()) }
+    /// Puts df/dy in `out`, in the order of the pattern. False: the solver takes differences.
+    fn jacobian(mut p: Self, t: f64, y: [f64], mut out: [f64]) -> bool { false }
+    /// Puts df/dt in `out`, for the Rosenbrock methods. False: the solver takes a difference.
+    fn time_slope(mut p: Self, t: f64, y: [f64], mut out: [f64]) -> bool { false }
+    /// Puts `M` in `out`, in the order of the pattern. False: `M` is the identity.
+    fn mass(p: Self, mut out: [f64]) -> bool { false }
+    /// `f` does not depend on `t`.
+    fn autonomous(p: Self) -> bool { false }
+
+    /// How many event functions there are. An event happens where one of them crosses zero, or comes to zero.
+    /// A jump over zero, by the answer to an event or a stop, does not count. See docs/events.md.
+    fn events(p: Self) -> u64 { 0 }
+    fn event(mut p: Self, t: f64, y: [f64], mut out: [f64]) {}
+    /// Which states each event function reads, if the model knows: function `i` those in `rows[starts[i]..starts[i + 1]]`, rising, and `size()` if it
+    /// reads the time. Then the solver looks for many events at once. Empty: it does not say.
+    fn event_reads(p: Self) -> Pattern { Pattern { starts: [], rows: [] } }
+    /// The direction in which event `i` counts.
+    fn crossing(p: Self, i: u64) -> Crossing { .Both }
+    /// Event `i` happened. May change the state and the model. False ends the solve here. Events at the same
+    /// instant are all answered, in the order of `i`, and each answer starts from the state the last one left.
+    fn on_event(mut p: Self, i: u64, t: f64, mut y: [f64]) -> bool { true }
+    /// Event function `i` was zero at `t`, and in the step from there it went `above` zero, or below. For models whose
+    /// equations switch where it is zero: true says that the model switched because of this. The step is then thrown
+    /// away, and the solve goes on from `t` again. Also called when moving `y` onto the constraints of a DAE carried the
+    /// function to that side; true then moves `y` again, with the new equations. See docs/events.md.
+    fn on_side(mut p: Self, i: u64, above: bool, t: f64, y: [f64]) -> bool { false }
+    /// The first time after `t`, in the direction of the solve, at which the solver must stop, such as that of the
+    /// next dose. At the start of a solve, `t` itself counts too, until `on_stop` was called. A stop at the end of the solve is left to
+    /// the next solve.
+    fn next_stop(p: Self, t: f64) -> f64 { std.f64.INFINITY }
+    /// The solver stands exactly at such a time, and has answered the events there. May change the state and the model.
+    /// If `next_stop` still says `t` after that, the solver asks again: doses whose times depend on other parameters
+    /// must be given one by one, for the sensitivities.
+    fn on_stop(mut p: Self, t: f64, mut y: [f64]) {}
+
+    // For sensitivities, see docs/sensitivities.md. The solver asks for them if there is room for them behind the
+    // state: one column for each parameter that they are wanted for. They need `jacobian` too.
+
+    fn parameters(p: Self) -> u64 { 0 }
+    /// The value of parameter `j`, or its usual size if it is 0. Only used to say what a small error is.
+    fn parameter(p: Self, j: u64) -> f64 { 1.0 }
+    /// Which equations each parameter is in, by columns.
+    fn parameter_pattern(p: Self) -> Pattern { Pattern { starts: [], rows: [] } }
+    /// Puts df/dp in `out`, in the order of that pattern. False: the model cannot.
+    fn by_parameters(mut p: Self, t: f64, y: [f64], mut out: [f64]) -> bool { false }
+
+    // Only for the Rosenbrock methods, whose steps have the Jacobian in them, so that their derivatives need second ones. For given numbers
+    // `k`, one for each state, and `tau`, let `D = df/dy k + tau df/dt`: how fast `f` changes if `y` moves along `k` and `t` along `tau`.
+    // A model that depends on the time needs `time_slope` too. See docs/sensitivities.md.
+
+    /// Which rows of `D` each state changes, by columns.
+    fn curve_pattern(p: Self) -> Pattern { Pattern.empty(p.size()) }
+    /// Puts dD/dy in `out`, in the order of that pattern. False: the model cannot. If `f` is linear in `y`, only a part with `tau` is left.
+    fn curve(mut p: Self, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool { false }
+    /// The same for dD/dp.
+    fn curve_parameter_pattern(p: Self) -> Pattern { Pattern.empty(p.parameters()) }
+    fn curve_by_parameters(mut p: Self, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool { false }
+
+    /// Puts the derivatives of event function `i` in `out`: by `t`, by each state, and by each parameter.
+    fn event_slope(mut p: Self, i: u64, t: f64, y: [f64], mut out: [f64]) { std.slice.fill(mut out, std.f64.NAN) }
+    /// The solver is about to call `on_event(i, t, y)`, which will change `y` to some `h(t, y, p)`. Changes each
+    /// column `s` of `columns` to `dh/dt shift[j] + dh/dy s + dh/dp`. An event that leaves the state alone has nothing
+    /// to do here.
+    fn after_event(mut p: Self, i: u64, t: f64, y: [f64], shift: [f64], mut columns: [f64]) {}
+    /// Puts the derivatives of the time of the next stop, which is `t`, by each parameter in `out`. Starts as zeros.
+    fn stop_slope(mut p: Self, t: f64, mut out: [f64]) {}
+    /// As `after_event`, before `on_stop(t, y)`.
+    fn after_stop(mut p: Self, t: f64, y: [f64], shift: [f64], mut columns: [f64]) {}
+
+    // For the way back, see bde/tape.blood.
+
+    /// Event `i` changed the state from `y` to some `h(t, y, p)`. `by` is a row of numbers, one for each state. Adds `by dh/dp` to `gradient`,
+    /// returns `by dh/dt`, and changes `by` to `by dh/dy`. An event that leaves the state alone has nothing to do here.
+    fn back_event(mut p: Self, i: u64, t: f64, y: [f64], mut by: [f64], mut gradient: [f64]) -> f64 { 0.0 }
+    /// The same for the answer to a stop. They are counted from 0 through the whole solve.
+    fn back_stop(mut p: Self, i: u64, t: f64, y: [f64], mut by: [f64], mut gradient: [f64]) -> f64 { 0.0 }
+
+    // The way back asks for `jacobian` and `by_parameters` at times that are long past, when events may have changed the model since. With the next
+    // three it can put the model back. Without them, a model with events or stops costs much more memory: the solver then stores these
+    // matrices for every step. See docs/sensitivities.md.
+
+    /// How many numbers tell all that can change in the equations during a solve, such as switches. 0: nothing does. None: the model does not say.
+    fn memory_size(p: Self) -> Option<u64> { .None }
+    /// Puts these numbers in `out`.
+    fn memory(p: Self, mut out: [f64]) {}
+    /// Makes the equations those of the time when `memory` gave `from`.
+    fn recall(mut p: Self, from: [f64]) {}
+}
+
+/// What the solver asks of a model that is not written in Blood. A `Problem` is not allowed to call C, but a closure is.
+/// So for such a model the solver calls `ask(what, t, y, out)`, which does what the function of that name does in `Problem`.
+@derive(Copy)
+pub enum Ask {
+    Rhs
+    Jacobian
+    Event
+    TimeSlope
+    /// This event happened. `out` starts as `y`, and may change. False ends the solve.
+    OnEvent(u64)
+    /// Event function `.0` went above zero, or below. True if the model switched. `out` is empty.
+    OnSide(u64, bool)
+    /// The solver stands at a stop. `out` is `y` after `Problem.on_stop`, and may change. The answer does not count.
+    OnStop
+    /// The rest is for sensitivities.
+    ByParameters
+    /// `y` is the state, behind it `k`, and then `tau`.
+    Curve
+    CurveByParameters
+    EventSlope(u64)
+    StopSlope
+    /// `y` is the state, and behind it the shifts. `out` has the columns.
+    AfterEvent(u64)
+    AfterStop
+    /// `out` is `by`, `gradient`, and a place for what the function returns.
+    BackEvent(u64)
+    BackStop(u64)
+    /// `out` gets as many numbers as `Problem.memory_size` says.
+    Memory
+    /// `y` has these numbers.
+    Recall
+    /// Not about the model: a library is to do this with a large block of the LU. `y` and `out` are its arrays.
+    Dense(lu.Dense)
+}
+
+/// The answer for models in Blood, which are never asked this way.
+pub fn never(move what: Ask, t: f64, y: [f64], mut out: [f64]) -> bool { false }
+
+// Which of the two ways a model has is known when it is compiled, so this costs a model in Blood nothing.
+
+@inline(always)
+fn rhs<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64], mut out: [f64]) {
+    if Problem.outside<P>() { let _ = ask(.Rhs, t, y, mut out) } else { p.rhs(t, y, mut out) }
+}
+@inline(always)
+fn jacobian<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64], mut out: [f64]) -> bool {
+    if Problem.outside<P>() { ask(.Jacobian, t, y, mut out) } else { p.jacobian(t, y, mut out) }
+}
+@inline(always)
+fn events_at<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64], mut out: [f64]) {
+    if Problem.outside<P>() { let _ = ask(.Event, t, y, mut out) } else { p.event(t, y, mut out) }
+}
+@inline(always)
+fn on_event<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, i: u64, t: f64, y: [f64], mut out: [f64]) -> bool {
+    if Problem.outside<P>() { ask(.OnEvent(i), t, y, mut out) } else { p.on_event(i, t, mut out) }
+}
+@inline(always)
+fn time_slope<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64], mut out: [f64]) -> bool {
+    if Problem.outside<P>() { ask(.TimeSlope, t, y, mut out) } else { p.time_slope(t, y, mut out) }
+}
+@inline(always)
+fn on_side<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, i: u64, above: bool, t: f64, y: [f64]) -> bool {
+    if !Problem.outside<P>() { return p.on_side(i, above, t, y) }
+    let nothing: [f64; 0] = []
+    ask(.OnSide(i, above), t, y, mut nothing)
+}
+@inline(always)
+fn on_stop<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64], mut out: [f64]) {
+    p.on_stop(t, mut out)
+    if Problem.outside<P>() { let _ = ask(.OnStop, t, y, mut out) }
+}
+@inline
+fn by_parameters<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64], mut out: [f64]) -> bool {
+    if Problem.outside<P>() { ask(.ByParameters, t, y, mut out) } else { p.by_parameters(t, y, mut out) }
+}
+/// `both` is the state, `k` and `tau`, one behind the other.
+@inline
+fn curve<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, both: [f64], mut out: [f64]) -> bool {
+    let n = p.size()
+    if Problem.outside<P>() { ask(.Curve, t, both, mut out) } else { p.curve(t, both[0..n], both[n..2 * n], both[2 * n], mut out) }
+}
+@inline
+fn curve_by_parameters<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, both: [f64], mut out: [f64]) -> bool {
+    let n = p.size()
+    if Problem.outside<P>() { ask(.CurveByParameters, t, both, mut out) } else { p.curve_by_parameters(t, both[0..n], both[n..2 * n], both[2 * n], mut out) }
+}
+@inline
+fn event_slope<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, i: u64, t: f64, y: [f64], mut out: [f64]) {
+    if Problem.outside<P>() { let _ = ask(.EventSlope(i), t, y, mut out) } else { p.event_slope(i, t, y, mut out) }
+}
+@inline
+fn stop_slope<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64], mut out: [f64]) {
+    if Problem.outside<P>() { let _ = ask(.StopSlope, t, y, mut out) } else { p.stop_slope(t, mut out) }
+}
+/// `both` is the state and the shifts, one behind the other.
+@inline
+fn after_event<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, i: u64, t: f64, both: [f64], mut columns: [f64]) {
+    let n = p.size()
+    if Problem.outside<P>() { let _ = ask(.AfterEvent(i), t, both, mut columns) } else { p.after_event(i, t, both[0..n], both[n..], mut columns) }
+}
+@inline
+fn after_stop<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, both: [f64], mut columns: [f64]) {
+    let n = p.size()
+    if Problem.outside<P>() { let _ = ask(.AfterStop, t, both, mut columns) } else { p.after_stop(t, both[0..n], both[n..], mut columns) }
+}
+@inline
+fn back_event<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, i: u64, t: f64, y: [f64], mut by: [f64], mut gradient: [f64]) -> f64 {
+    if Problem.outside<P>() { back_outside(ask, .BackEvent(i), t, y, mut by, mut gradient) } else { p.back_event(i, t, y, mut by, mut gradient) }
+}
+@inline
+fn back_stop<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, i: u64, t: f64, y: [f64], mut by: [f64], mut gradient: [f64]) -> f64 {
+    if Problem.outside<P>() { back_outside(ask, .BackStop(i), t, y, mut by, mut gradient) } else { p.back_stop(i, t, y, mut by, mut gradient) }
+}
+@inline
+fn memory<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, y: [f64], mut out: [f64]) {
+    if Problem.outside<P>() { let _ = ask(.Memory, 0.0, y, mut out) } else { p.memory(mut out) }
+}
+@inline
+fn recall<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, from: [f64]) {
+    let nothing: [f64; 0] = []
+    if Problem.outside<P>() { let _ = ask(.Recall, 0.0, from, mut nothing) } else { p.recall(from) }
+}
+priv fn back_outside(ask: (move Ask, f64, [f64], mut [f64]) -> bool, move what: Ask, t: f64, y: [f64], mut by: [f64], mut gradient: [f64]) -> f64 {
+    let (n, m) = (by.len(), gradient.len())
+    let out = by.to_vec()
+    for v in gradient { out.push(v) }
+    out.push(0.0)
+    let _ = ask(move what, t, y, mut out)
+    copy(mut by, out[0..n])
+    copy(mut gradient, out[n..n + m])
+    out[n + m]
+}

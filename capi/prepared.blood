@@ -1,0 +1,817 @@
+/// Models whose functions are SymEngine's: `bde_model_new` prepares one, `bde_model_solve` solves it many times.
+///
+/// Every function reads one array: `t`, the states, the parameters, the flags of the switches, and the amount of a jump.
+/// A **switch** is a comparison in the equations. Its flag, 0 or 1, stays fixed while the solver steps, and an event
+/// function is zero where the comparison changes. A **jump** changes the state at once, at a given time or at an event.
+/// See docs/models-from-python.md.
+namespace bde_capi
+
+/// The address of a function, and of its data. Zero: there is none.
+@derive(Copy)
+priv struct Code { f: u64, data: u64 }
+
+/// Code for the entries of a sparse matrix, by columns: column `j` has the rows `rows[starts[j]..starts[j + 1]]`.
+priv struct Matrix { code: Code, starts: Vec<u64>, rows: Vec<u64> }
+/// The derivatives of a function by `t`, by the states and by the parameters. `by_t` gives every value.
+priv struct Slopes { by_t: Code, by_y: Matrix, by_p: Matrix }
+
+/// What only sensitivities need. See docs/sensitivities.md.
+priv struct Derivatives {
+    /// df/dp.
+    by_p: Matrix
+    conditions: Slopes
+    /// For each jump: the derivatives of the state after it, and of its delay by the parameters.
+    changes: Vec<Slopes>
+    delays: Vec<Matrix>
+    /// For each jump: the derivatives of the state after it by its amount.
+    by_amount: Vec<Code>
+    /// The second derivatives, for Rosenbrock methods: those of `D = df/dy k + tau df/dt` by the states and by the parameters. Their functions read
+    /// `k` and `tau` behind the other numbers. Without columns until `bde_model_curves`.
+    curve: Matrix
+    curve_by_p: Matrix
+}
+
+priv fn Matrix.none() -> Matrix { Matrix { code: Code { f: 0, data: 0 }, starts: [], rows: [] } }
+priv fn Derivatives.none() -> Derivatives {
+    let conditions = Slopes { by_t: Code { f: 0, data: 0 }, by_y: Matrix.none(), by_p: Matrix.none() }
+    Derivatives { by_p: Matrix.none(), conditions: move conditions, changes: [], delays: [], by_amount: [], curve: Matrix.none(), curve_by_p: Matrix.none() }
+}
+
+/// The columns that a solve has behind the state. Column `j` says how the state changes when the parameters `which[e]`
+/// move together, each at the speed `weights[e]`, for `e` in `starts[j]..starts[j + 1]`. One parameter with weight 1
+/// gives dy/dp. A column without parameters is one by the first state, or by a jump: see `Plan`. `sizes` says how far one can go along each
+/// column before something changes by about its own size, for the error test.
+priv struct Columns { starts: Vec<u64>, which: Vec<u64>, weights: Vec<f64>, sizes: Vec<f64> }
+
+/// One column for each of `n` numbers.
+priv fn Columns.each(n: u64) -> Columns {
+    let c = Columns { starts: [0], which: [], weights: Vec.filled(n, 1.0f64), sizes: [] }
+    for k in 0..n {
+        c.which.push(k)
+        c.starts.push(k + 1)
+    }
+    c
+}
+
+priv fn Columns.count(c: Columns) -> u64 { c.starts.len() - 1 }
+
+/// Where the columns of `m` have entries, `m` being the derivatives by the parameters, with `n` rows. And for each entry
+/// that goes into a column, one parameter after another, its place among these. No places if the columns are those of `m` as they are.
+priv fn Columns.pattern(c: Columns, n: u64, m: Matrix) -> (bde.Pattern, Vec<u64>) {
+    let found = bde.Pattern { starts: [0], rows: [] }
+    let place = Vec.new<u64>()
+    if m.starts.len() == 0 { return (move found, move place) }
+    let used = Vec.filled(n, false)
+    let at = Vec.filled(n, 0u64)
+    for j in 0..c.count() {
+        let own = c.starts[j]..c.starts[j + 1]
+        for e in own { for k in m.starts[c.which[e]]..m.starts[c.which[e] + 1] { used[m.rows[k]] = true } }
+        for i in 0..n {
+            if used[i] {
+                at[i] = found.rows.len()
+                found.rows.push(i)
+                used[i] = false
+            }
+        }
+        for e in own { for k in m.starts[c.which[e]]..m.starts[c.which[e] + 1] { place.push(at[m.rows[k]]) } }
+        found.starts.push(found.rows.len())
+    }
+    let same = place.len() == m.rows.len()
+    for k in 0..place.len() { same = same && place[k] == k }
+    for w in c.weights { same = same && w == 1.0 }
+    if same { place.clear() }
+    (move found, move place)
+}
+
+priv struct Prepared {
+    model: Model
+    work: bde.Stiff
+    parts: Parts
+    /// The jumps of the last solve or batch, one solve after another, and when they happened.
+    jumped: Vec<u64>
+    jumped_at: Vec<f64>
+}
+
+/// What a model is made of.
+priv struct Parts {
+    rhs: Code
+    jacobian: Code
+    time_slope: Code
+    /// Fills in the event functions: one for each switch, then one for each jump that has a condition.
+    conditions: Code
+    /// For each switch: whether the comparison also holds at equality. It holds where its function is above zero.
+    at_equal: Vec<bool>
+    /// The new state after each jump.
+    changes: Vec<Code>
+    /// For each jump with a condition: its number in `changes`, and whether it ends the solve.
+    caused: Vec<u64>
+    ends: Vec<bool>
+    /// Empty until `bde_model_slopes`.
+    slopes: Derivatives
+}
+
+/// The jumps with known times: when, which and how much, and how many were made. In the direction of the solve.
+/// `by_time` and `by_amount` have for each the column that belongs to its time or amount. No such column: none is wanted.
+priv struct Plan { stops: Vec<f64>, which: Vec<u64>, amounts: Vec<f64>, by_time: Vec<u64>, by_amount: Vec<u64>, given: u64 }
+
+/// What changes during a solve.
+priv struct Live {
+    n: u64
+    library: Library
+    /// For sensitivities. `pattern` and `place` are those of df/dp; see `Columns.pattern`.
+    wanted: Columns
+    pattern: bde.Pattern
+    place: Vec<u64>
+    /// The same for the second derivatives.
+    curve_pattern: bde.Pattern
+    curve_place: Vec<u64>
+    plan: Plan
+    /// The array that the functions read. `flags` is where the flags start.
+    x: Vec<f64>
+    flags: u64
+    g: Vec<f64>
+    /// The flags before the events at the instant `last`, and which switches had their event there.
+    was: Vec<f64>
+    answered: Vec<bool>
+    last: f64
+    switches: u64
+    jumped: Vec<u64>
+    jumped_at: Vec<f64>
+}
+
+priv fn Live.new(n: u64, library: Library, parts: Parts, p: [f64], move wanted: Columns, move plan: Plan) -> Live {
+    let (pattern, place) = wanted.pattern(n, parts.slopes.by_p)
+    let (curve_pattern, curve_place) = wanted.pattern(n, parts.slopes.curve_by_p)
+    let m = parts.at_equal.len()
+    let x = Vec.filled(2 + n + p.len() + m, 0.0f64)
+    for i in 0..p.len() { x[1 + n + i] = p[i] }
+    Live { n, library, wanted: move wanted, pattern: move pattern, place: move place, curve_pattern: move curve_pattern, curve_place: move curve_place, plan: move plan, x, flags: 1 + n + p.len(), g: Vec.filled(m + parts.caused.len(), 0.0f64), was: Vec.filled(m, 0.0f64), answered: Vec.filled(m, false), last: std.f64.NAN, switches: 0, jumped: [], jumped_at: [] }
+}
+
+priv fn call(c: Code, x: [f64], mut out: [f64]) needs { Callback, Lapack } { Callback.packed(c.f, mut out, x, c.data) }
+
+priv fn Live.at(mut l: Live, t: f64, y: [f64]) requires y.len() == l.n {
+    l.x[0] = t
+    let _ = std.slice.copy_from(mut l.x[1..1 + y.len()], y)
+}
+
+/// Reads the flags from the comparisons at `(t, y)`, except those that an event at this instant has just set.
+/// A comparison can depend on another switch, so this repeats until nothing changes.
+priv fn Live.read_flags(mut l: Live, p: Parts, t: f64, y: [f64]) needs { Callback, Lapack } {
+    let m = p.at_equal.len()
+    if m == 0 { return }
+    l.at(t, y)
+    for _ in 0..=m {
+        call(p.conditions, l.x, mut l.g)
+        let same = true
+        for i in 0..m {
+            if l.answered[i] { continue }
+            let holds = if l.g[i] > 0.0 || (p.at_equal[i] && l.g[i] == 0.0) { 1.0 } else { 0.0 }
+            same = same && holds == l.x[l.flags + i]
+            l.x[l.flags + i] = holds
+        }
+        if same { return }
+    }
+}
+
+priv fn Live.jump(mut l: Live, p: Parts, which: u64, amount: f64, t: f64, mut y: [f64]) needs { Callback, Lapack } {
+    l.at(t, y)
+    l.x[l.x.len() - 1] = amount
+    call(p.changes[which], l.x, mut y)
+    l.jumped.push(which)
+    l.jumped_at.push(t)
+    std.slice.fill(mut l.answered, false)
+}
+
+/// Event `i` happened. Switches come first, so a jump at the same instant reads all flags again.
+priv fn Live.event(mut l: Live, p: Parts, i: u64, t: f64, mut y: [f64]) -> bool needs { Callback, Lapack } {
+    let m = p.at_equal.len()
+    if i >= m {
+        l.jump(p, p.caused[i - m], 0.0, t, mut y)
+        l.read_flags(p, t, y)
+        return !p.ends[i - m]
+    }
+    if t != l.last {
+        for k in 0..m { l.was[k] = l.x[l.flags + k] }
+        std.slice.fill(mut l.answered, false)
+        l.last = t
+    }
+    l.x[l.flags + i] = 1.0 - l.was[i]
+    l.answered[i] = true
+    l.switches += 1
+    l.read_flags(p, t, y)
+    true
+}
+
+/// Event function `i` was zero, and is now `above` zero or below. True if that turns a switch.
+priv fn Live.side(mut l: Live, p: Parts, i: u64, above: bool) -> bool {
+    if i >= p.at_equal.len() { return false }
+    let holds = if above { 1.0 } else { 0.0 }
+    let turned = l.x[l.flags + i] != holds
+    l.x[l.flags + i] = holds
+    l.last = std.f64.NAN
+    turned
+}
+
+priv fn Live.due(l: Live, t: f64) -> bool { l.plan.given < l.plan.stops.len() && l.plan.stops[l.plan.given] == t }
+
+/// Makes the next jump if it is planned for this instant, and reads all flags.
+priv fn Live.stand(mut l: Live, p: Parts, t: f64, mut y: [f64]) needs { Callback, Lapack } {
+    if l.due(t) {
+        l.jump(p, l.plan.which[l.plan.given], l.plan.amounts[l.plan.given], t, mut y)
+        l.plan.given += 1
+    }
+    std.slice.fill(mut l.answered, false)
+    l.last = std.f64.NAN
+    l.read_flags(p, t, y)
+}
+
+/// The entries of a matrix at the point in `x`.
+priv fn Matrix.entries(m: Matrix, x: [f64]) -> Vec<f64> needs { Callback, Lapack } {
+    // Code without formulas writes one zero.
+    let out = Vec.filled(std.num.max(m.rows.len(), 1), 0.0f64)
+    if m.code.f != 0 { call(m.code, x, mut out) }
+    out
+}
+
+/// The derivatives of the time of the next planned jump: those of its delay by the parameters, and 1 in its own column.
+priv fn Live.stop_slope(l: Live, p: Parts, mut out: [f64]) needs { Callback, Lapack } {
+    p.slopes.delays[l.plan.which[l.plan.given]].add_columns(l.x, l.wanted, 1, mut out)
+    let own = l.plan.by_time[l.plan.given]
+    if own < out.len() { out[own] += 1.0 }
+}
+
+/// Adds the wanted columns to those in `out`, which are `apart` numbers from each other. A matrix of one row has columns
+/// of one number.
+priv fn Matrix.add_columns(m: Matrix, x: [f64], wanted: Columns, apart: u64, mut out: [f64]) needs { Callback, Lapack } {
+    let v = m.entries(x)
+    for j in 0..wanted.count() {
+        for e in wanted.starts[j]..wanted.starts[j + 1] {
+            let one = wanted.which[e]
+            for k in m.starts[one]..m.starts[one + 1] { out[j * apart + m.rows[k]] += wanted.weights[e] * v[k] }
+        }
+    }
+}
+
+/// Takes the columns through the next planned jump. The one of its amount also gets `dh/damount`.
+priv fn Live.through_stop(mut l: Live, p: Parts, t: f64, y: [f64], shift: [f64], mut columns: [f64]) needs { Callback, Lapack } {
+    let which = l.plan.which[l.plan.given]
+    l.through(p, which, l.plan.amounts[l.plan.given], t, y, shift, mut columns)
+    let own = l.plan.by_amount[l.plan.given]
+    if own < l.wanted.count() {
+        let change = Vec.filled(l.n, 0.0f64)
+        call(p.slopes.by_amount[which], l.x, mut change)
+        for i in 0..l.n { columns[own * l.n + i] += change[i] }
+    }
+}
+
+/// Takes the columns through a jump from `y` to `h(t, y, p)`:
+/// `dh/dt shift + dh/dy s + dh/dp`.
+priv fn Live.through(mut l: Live, p: Parts, which: u64, amount: f64, t: f64, y: [f64], shift: [f64], mut columns: [f64]) needs { Callback, Lapack } {
+    l.at(t, y)
+    l.x[l.x.len() - 1] = amount
+    p.slopes.changes[which].through(l.n, l.x, l.wanted, shift, mut columns)
+}
+
+priv fn Slopes.through(h: Slopes, n: u64, x: [f64], wanted: Columns, shift: [f64], mut columns: [f64]) needs { Callback, Lapack } {
+    let by_t = Vec.filled(n, 0.0f64)
+    call(h.by_t, x, mut by_t)
+    let by_y = h.by_y.entries(x)
+    let old = columns.to_vec()
+    for j in 0..wanted.count() {
+        for i in 0..n { columns[j * n + i] = by_t[i] * shift[j] }
+        for k in 0..n { for e in h.by_y.starts[k]..h.by_y.starts[k + 1] { columns[j * n + h.by_y.rows[e]] += by_y[e] * old[j * n + k] } }
+    }
+    h.by_p.add_columns(x, wanted, n, mut columns)
+}
+
+/// The way back through a jump from `y` to `h(t, y, p)`. `out` starts with a row `by` of `n` numbers: it becomes `dh/dy' by`. Behind it,
+/// `dh/dp' by` is added for each wanted column, and the last number becomes `by · dh/dt`. The state of `l` itself does not count, as it
+/// is that at the end of the solve. A change reads no flags.
+priv fn Live.back(mut l: Live, p: Parts, which: u64, amount: f64, by_amount: u64, t: f64, y: [f64], mut out: [f64]) needs { Callback, Lapack } {
+    let (n, m) = (l.n, l.wanted.count())
+    l.at(t, y)
+    l.x[l.x.len() - 1] = amount
+    let h = p.slopes.changes[which]
+    let by = out[0..n].to_vec()
+    let one = Vec.filled(n, 0.0f64)
+    call(h.by_t, l.x, mut one)
+    out[n + m] = dot(by, one)
+    if by_amount < m {
+        call(p.slopes.by_amount[which], l.x, mut one)
+        out[n + by_amount] += dot(by, one)
+    }
+    std.slice.fill(mut out[0..n], 0.0)
+    h.by_y.add_products(l.x, Columns.each(n), by, mut out[0..n])
+    h.by_p.add_products(l.x, l.wanted, by, mut out[n..n + m])
+}
+
+priv fn dot(a: [f64], b: [f64]) -> f64 {
+    let sum = 0.0f64
+    for i in 0..a.len() { sum += a[i] * b[i] }
+    sum
+}
+
+/// Adds the product of `by` and each wanted column to `out`.
+priv fn Matrix.add_products(m: Matrix, x: [f64], wanted: Columns, by: [f64], mut out: [f64]) needs { Callback, Lapack } {
+    let v = m.entries(x)
+    for j in 0..wanted.count() {
+        for e in wanted.starts[j]..wanted.starts[j + 1] {
+            let one = wanted.which[e]
+            for k in m.starts[one]..m.starts[one + 1] { out[j] += wanted.weights[e] * v[k] * by[m.rows[k]] }
+        }
+    }
+}
+
+/// The derivatives of event function `i`: by `t`, by each state, and for each wanted column.
+priv fn Live.event_slope(mut l: Live, p: Parts, i: u64, t: f64, y: [f64], mut out: [f64]) needs { Callback, Lapack } {
+    std.slice.fill(mut out, 0.0)
+    l.at(t, y)
+    let by_t = l.g.clone()
+    call(p.slopes.conditions.by_t, l.x, mut by_t)
+    out[0] = by_t[i]
+    p.slopes.conditions.by_y.row(i, l.x, Columns.each(l.n), mut out[1..1 + l.n])
+    p.slopes.conditions.by_p.row(i, l.x, l.wanted, mut out[1 + l.n..])
+}
+
+/// Adds row `i` of the wanted columns to `out`.
+priv fn Matrix.row(m: Matrix, i: u64, x: [f64], wanted: Columns, mut out: [f64]) needs { Callback, Lapack } {
+    let v = m.entries(x)
+    for j in 0..wanted.count() {
+        for e in wanted.starts[j]..wanted.starts[j + 1] {
+            let one = wanted.which[e]
+            for k in m.starts[one]..m.starts[one + 1] { if m.rows[k] == i { out[j] += wanted.weights[e] * v[k] } }
+        }
+    }
+}
+
+/// The entries of the wanted columns of df/dp, one column behind the other.
+priv fn Live.by_parameters(mut l: Live, p: Parts, t: f64, y: [f64], mut out: [f64]) -> bool needs { Callback, Lapack } {
+    l.at(t, y)
+    p.slopes.by_p.put_columns(l.x, l.wanted, l.place, mut out)
+    true
+}
+
+/// The entries of the wanted columns of a matrix, in the order that `Columns.pattern` gave with `place`.
+priv fn Matrix.put_columns(m: Matrix, x: [f64], wanted: Columns, place: [u64], mut out: [f64]) needs { Callback, Lapack } {
+    if m.rows.len() == 0 { return }
+    if place.len() == 0 {
+        // Either the columns are those of the matrix, or they have no entries at all.
+        if out.len() >= m.rows.len() { call(m.code, x, mut out) }
+        return
+    }
+    let v = m.entries(x)
+    std.slice.fill(mut out, 0.0)
+    let next: u64 = 0
+    for e in 0..wanted.which.len() {
+        let one = wanted.which[e]
+        for k in m.starts[one]..m.starts[one + 1] {
+            out[place[next]] += wanted.weights[e] * v[k]
+            next += 1
+        }
+    }
+}
+
+/// The second derivatives. `both` is the state, `k` and `tau`. False if the model has none.
+priv fn Live.curve(mut l: Live, p: Parts, by_parameters: bool, t: f64, both: [f64], mut out: [f64]) -> bool needs { Callback, Lapack } {
+    if p.slopes.curve.starts.len() == 0 { return false }
+    l.at(t, both[0..l.n])
+    let x = l.x.clone()
+    for v in both[l.n..] { x.push(v) }
+    if by_parameters { p.slopes.curve_by_p.put_columns(x, l.wanted, l.curve_place, mut out) } else { copy(mut out, p.slopes.curve.entries(x)[0..out.len()]) }
+    true
+}
+
+/// Answers the solver; see `bde.Ask`.
+priv fn Live.answer(mut l: Live, p: Parts, move what: bde.Ask, t: f64, y: [f64], mut out: [f64]) -> bool needs { Callback, Lapack } {
+    match what {
+        .Dense(work) => { return l.library.answer(work, y, mut out) }
+        .OnEvent(i) => { return l.event(p, i, t, mut out) }
+        .OnSide(i, above) => { return l.side(p, i, above) }
+        .OnStop => {
+            l.stand(p, t, mut out)
+            return true
+        }
+        .ByParameters => { return l.by_parameters(p, t, y, mut out) }
+        .Curve => { return l.curve(p, false, t, y, mut out) }
+        .CurveByParameters => { return l.curve(p, true, t, y, mut out) }
+        .EventSlope(i) => {
+            l.event_slope(p, i, t, y, mut out)
+            return true
+        }
+        .StopSlope => {
+            l.stop_slope(p, mut out)
+            return true
+        }
+        .AfterEvent(i) => {
+            let m = p.at_equal.len()
+            // A switch leaves the state alone.
+            if i >= m { l.through(p, p.caused[i - m], 0.0, t, y[0..l.n], y[l.n..], mut out) }
+            return true
+        }
+        .AfterStop => {
+            l.through_stop(p, t, y[0..l.n], y[l.n..], mut out)
+            return true
+        }
+        .BackEvent(i) => {
+            let m = p.at_equal.len()
+            if i >= m { l.back(p, p.caused[i - m], 0.0, l.wanted.count(), t, y, mut out) }
+            return true
+        }
+        .BackStop(i) => {
+            l.back(p, l.plan.which[i], l.plan.amounts[i], l.plan.by_amount[i], t, y, mut out)
+            return true
+        }
+        // Besides the time and the state, the functions read only the parameters, which stay, and the flags.
+        .Memory => {
+            copy(mut out, l.x[l.flags..l.flags + out.len()])
+            return true
+        }
+        .Recall => {
+            copy(mut l.x[l.flags..l.flags + y.len()], y)
+            return true
+        }
+        _ => {}
+    }
+    l.at(t, y)
+    match what {
+        .Rhs => call(p.rhs, l.x, mut out)
+        // Without a function, the solver takes differences.
+        .Jacobian => {
+            if p.jacobian.f == 0 { return false }
+            call(p.jacobian, l.x, mut out)
+        }
+        .TimeSlope => {
+            if p.time_slope.f == 0 { return false }
+            call(p.time_slope, l.x, mut out)
+        }
+        _ => call(p.conditions, l.x, mut out)
+    }
+    true
+}
+
+/// The model of one solve, for the solver. It stops where `live` has jumps left.
+priv fn Model.with_plan(m: Model, parts: Parts, live: Live) -> Model {
+    let own = Model.plain(m.n, [], [])
+    own.mass = m.mass.clone()
+    // `work` already knows the pattern. Only derivatives need it again: at events of a model with a mass matrix, and in Rosenbrock methods.
+    if m.mass.len() > 0 || parts.slopes.curve.starts.len() > 0 { own.pattern = m.pattern.clone() }
+    own.ways = m.ways.clone()
+    own.event_reads = m.event_reads.clone()
+    own.still = m.still
+    own.stops = live.plan.stops.clone()
+    own.given = live.plan.given
+    own.parameters = live.wanted.sizes.clone()
+    own.by_p = live.pattern.clone()
+    own.curve = bde.Pattern { starts: parts.slopes.curve.starts.clone(), rows: parts.slopes.curve.rows.clone() }
+    own.curve_by_p = live.curve_pattern.clone()
+    own.work = m.work
+    own.switches = .Some(parts.at_equal.len())
+    own
+}
+
+/// Studies a model with `n` states, once for many solves. `starts` and `rows` are the pattern of df/dy by columns, and
+/// `mass` is as in `Model`. `work` is as in `bde.Problem.work`, or 0 if it is not known.
+/// Returns a handle for `bde_model_solve`, which any thread may use, but only one at a time. `bde_model_free` ends it.
+///
+/// `functions` has the addresses of a function and of its data, for f, df/dy, df/dt and the event functions, and then
+/// for each jump. Those that are not there are zero; without a df/dt, `f` does not depend on `t`, unless
+/// the address of its data is 1: then it may, and the solver takes differences. So it does without a df/dy. `at_equal`, `caused`
+/// and `ends` are as in `Parts`, and `ways` as in `Model`, for each jump with a condition.
+@export("bde_model_new")
+pub fn model_new(n: u64, work: f64, starts: [u64], rows: [u64], mass: [f64], functions: [u64], at_equal: [i32], ways: [i32], caused: [u64], ends: [i32]) -> u64 {
+    let model = Model.plain(n, starts, rows)
+    model.mass = mass.to_vec()
+    for _ in at_equal { model.ways.push(0) }
+    for w in ways { model.ways.push(w) }
+    model.still = functions[4] == 0 && functions[5] == 0
+    model.work = if work > 0.0 { .Some(work) } else { .None }
+    let solver = bde.Stiff.new(model)
+    let code = Vec.with_capacity<Code>(functions.len() / 2)
+    for i in 0..functions.len() / 2 { code.push(Code { f: functions[2 * i], data: functions[2 * i + 1] }) }
+    let equal = Vec.with_capacity<bool>(at_equal.len())
+    for v in at_equal { equal.push(v != 0) }
+    let last = Vec.with_capacity<bool>(ends.len())
+    for v in ends { last.push(v != 0) }
+    std.hot.box_new_shared(Prepared {
+        model: move model
+        work: move solver
+        parts: Parts {
+            rhs: code[0], jacobian: code[1], time_slope: code[2], conditions: code[3], at_equal: move equal,
+            changes: code[4..].to_vec(), caused: caused.to_vec(), ends: move last, slopes: Derivatives.none(),
+        }
+        jumped: []
+        jumped_at: []
+    })
+}
+
+/// Tells which states each event function reads: function `i` those in `rows[starts[i]..starts[i + 1]]`, and `n` if it reads the time. See
+/// `bde.Problem.event_reads`.
+@export("bde_model_event_reads")
+pub fn model_event_reads(handle: u64, starts: [u64], rows: [u64]) {
+    let ready = std.hot.box_take<Prepared>(handle)
+    ready.model.event_reads = bde.Pattern { starts: starts.to_vec(), rows: rows.to_vec() }
+    std.hot.box_put(handle, move ready)
+}
+
+/// Takes matrices one after another from the arrays of `bde_model_slopes`.
+priv struct Reader { code: u64, start: u64, row: u64 }
+
+priv fn Reader.code(mut r: Reader, functions: [u64]) -> Code {
+    r.code += 1
+    Code { f: functions[2 * r.code - 2], data: functions[2 * r.code - 1] }
+}
+
+priv fn Reader.matrix(mut r: Reader, functions: [u64], columns: u64, starts: [u64], rows: [u64]) -> Matrix {
+    let own = starts[r.start..r.start + columns + 1].to_vec()
+    let count = own[columns]
+    r.start += columns + 1
+    r.row += count
+    Matrix { code: r.code(functions), starts: move own, rows: rows[r.row - count..r.row].to_vec() }
+}
+
+priv fn Reader.slopes(mut r: Reader, functions: [u64], n: u64, m: u64, starts: [u64], rows: [u64]) -> Slopes {
+    let by_t = r.code(functions)
+    let by_y = r.matrix(functions, n, starts, rows)
+    Slopes { by_t, by_y: move by_y, by_p: r.matrix(functions, m, starts, rows) }
+}
+
+/// Gives a model with `m` parameters the derivatives that sensitivities need. `functions` has the addresses of a function
+/// and of its data for df/dp; then for the event functions `g`: dg/dt, dg/dy, dg/dp; then for each jump to a state `h`:
+/// dh/dt, dh/dy, dh/dp, the derivatives of its delay by the parameters, zero if it has none, and dh/damount. `starts` and
+/// `rows` have the patterns of all of these, but for those by `t` and by the amount, one behind the other.
+@export("bde_model_slopes")
+pub fn model_slopes(handle: u64, m: u64, functions: [u64], starts: [u64], rows: [u64]) {
+    let ready = std.hot.box_take<Prepared>(handle)
+    let n = ready.model.n
+    let r = Reader { code: 0, start: 0, row: 0 }
+    let by_p = r.matrix(functions, m, starts, rows)
+    let conditions = r.slopes(functions, n, m, starts, rows)
+    let changes = Vec.new<Slopes>()
+    let delays = Vec.new<Matrix>()
+    let by_amount = Vec.new<Code>()
+    for _ in 0..ready.parts.changes.len() {
+        changes.push(r.slopes(functions, n, m, starts, rows))
+        delays.push(r.matrix(functions, m, starts, rows))
+        by_amount.push(r.code(functions))
+    }
+    ready.parts.slopes = Derivatives { by_p: move by_p, conditions: move conditions, changes: move changes, delays: move delays, by_amount: move by_amount, curve: Matrix.none(), curve_by_p: Matrix.none() }
+    std.hot.box_put(handle, move ready)
+}
+
+/// Gives a model the second derivatives that Rosenbrock methods need for theirs, after `bde_model_slopes`: `dD/dy` and `dD/dp`, see
+/// `Derivatives`. The arrays are as there.
+@export("bde_model_curves")
+pub fn model_curves(handle: u64, m: u64, functions: [u64], starts: [u64], rows: [u64]) {
+    let ready = std.hot.box_take<Prepared>(handle)
+    let r = Reader { code: 0, start: 0, row: 0 }
+    ready.parts.slopes.curve = r.matrix(functions, ready.model.n, starts, rows)
+    ready.parts.slopes.curve_by_p = r.matrix(functions, m, starts, rows)
+    std.hot.box_put(handle, move ready)
+}
+
+/// Returns 0 if there was no such handle, or it was in use.
+@export("bde_model_free")
+pub fn model_free(handle: u64) -> i32 { if std.hot.try_box_drop<Prepared>(handle) { 1 } else { 0 } }
+
+/// A solve after its end. `y` has the columns behind the state, if there are any.
+priv struct One { live: Live, y: Vec<f64>, saves: bde.Saves, report: bde.Report }
+
+/// As `bde.on_all_cores`, but a single solve uses `work` in place.
+priv fn on_all_cores<T: std.Portable>(count: u64, mut work: bde.Stiff, one: (u64, mut bde.Stiff) -> T from {}) -> Vec<T> needs { std.tasks.Tasks } {
+    if count == 1 { [one(0, mut work)] } else { bde.on_all_cores(count, work, one) }
+}
+
+/// What `bde_model_solve` starts from; see there.
+priv struct Batch {
+    count: u64
+    library: Library
+    p: [f64]
+    column_starts: [u64]
+    column_which: [u64]
+    column_weights: [f64]
+    column_sizes: [f64]
+    plan_at: [u64]
+    stops: [f64]
+    which: [u64]
+    amounts: [f64]
+    by_time: [u64]
+    by_amount: [u64]
+    y: [f64]
+    t0s: [f64]
+    t1s: [f64]
+    time_counts: [u64]
+    times: [f64]
+    /// Empty, or the most numbers that each solve may remember for the way back, 0 for no limit.
+    limits: [u64]
+}
+
+/// Solve `i` before its first step.
+priv fn Batch.start(b: Batch, i: u64, model: Model, parts: Parts) -> bde.Start<Model, Live> needs { Callback, Lapack } {
+    let wanted = Columns { starts: b.column_starts.to_vec(), which: b.column_which.to_vec(), weights: part(b.column_weights, i, b.column_which.len()), sizes: part(b.column_sizes, i, b.column_starts.len() - 1) }
+    let (from, to) = (b.plan_at[i], b.plan_at[i + 1])
+    let plan = Plan { stops: b.stops[from..to].to_vec(), which: b.which[from..to].to_vec(), amounts: b.amounts[from..to].to_vec(), by_time: b.by_time[from..to].to_vec(), by_amount: b.by_amount[from..to].to_vec(), given: 0 }
+    let own = i * (b.times.len() / b.count)
+    let times = b.times[own..own + b.time_counts[i]]
+    let saves = if b.limits.len() > 0 { bde.Saves.recorded(times) } else { bde.Saves.at(times) }
+    if b.limits.len() > 0 {
+        saves.tape.limit = b.limits[i]
+        saves.tape.along = wanted.sizes.clone()
+    }
+    let (p, y) = (part(b.p, i, b.p.len() / b.count), part(b.y, i, b.y.len() / b.count))
+    let live = Live.new(model.n, b.library, parts, p, move wanted, move plan)
+    live.read_flags(parts, b.t0s[i], y[0..model.n])
+    bde.Start { p: model.with_plan(parts, live), own: move live, y, t0: b.t0s[i], t1: b.t1s[i], saves }
+}
+
+/// Part `i` of an array that has `size` values for each solve.
+priv fn part(all: [f64], i: u64, size: u64) -> Vec<f64> { all[i * size..(i + 1) * size].to_vec() }
+
+/// Solves a prepared model once for each number in `codes`; several at once on all cores. The numbers of each solve come
+/// one block behind the other in `p`, `y` and `column_weights`, `column_sizes`; the rest is as in `bde_solve`.
+///
+/// The jumps of solve `i` are those from `plan_at[i]` to `plan_at[i + 1]`. `stops` are their times, which are known beforehand, in
+/// the direction of the solve, from its `t0s[i]` on and before its `t1s[i]`, with the number of the jump, its amount, and the columns
+/// of its time and of its amount, as in `Plan`. `times` has a block for each solve too, of which the first `time_counts[i]` are saved.
+///
+/// With sensitivities, after `bde_model_slopes`, `y` and each saved state have columns behind the state: `column_starts`,
+/// `column_which`, `column_weights` and `column_sizes` are those of `Columns`. Without, `column_starts` is one 0. Rosenbrock methods
+/// need `bde_model_curves` too.
+///
+/// `linear` is as in `linear_of`, and `library` as in `Library.new`.
+///
+/// `states` gets the state at each time, also in blocks, and NaN for those that a solve did not come to. `counters` has 9 numbers for each solve:
+/// those of `bde_solve`, with between them how often a switch turned, and how many jumps there were, for `bde_model_jumps`. `codes` gets what `bde_solve`
+/// would return. After a fault in the library (see `bde_last_trap_code`), solves that did not end have `UNSOLVED`.
+///
+/// `recorded` is empty, or has the most numbers that each solve may remember, 0 for no limit. Then it gets a number for each solve, for `bde_model_back`: 0 if the solve
+/// failed. Then the columns say what the way back is for. `y` has one column, or none: the derivative of the state in the direction `column_sizes`,
+/// whose error counts for the steps; see `Along`. `states` has no columns. `bde_recorded_free` ends it.
+@export("bde_model_solve")
+pub fn model_solve(
+    handle: u64,
+    method: [u8],
+    p: [f64],
+    column_starts: [u64],
+    column_which: [u64],
+    column_weights: [f64],
+    column_sizes: [f64],
+    plan_at: [u64],
+    stops: [f64],
+    which: [u64],
+    amounts: [f64],
+    by_time: [u64],
+    by_amount: [u64],
+    mut y: [f64],
+    t0s: [f64],
+    t1s: [f64],
+    rtol: f64,
+    atol: f64,
+    atols: [f64],
+    h_max: f64,
+    max_steps: u64,
+    max_order: u64,
+    keep_jacobian: i64,
+    before: i32,
+    linear: i32,
+    library: [u64],
+    time_counts: [u64],
+    times: [f64],
+    mut states: [f64],
+    mut ends: [f64],
+    mut counters: [u64],
+    mut codes: [i32],
+    mut recorded: [u64],
+) {
+    let .Some(stiff) = stiff_method(method) else {
+        std.slice.fill(mut states, std.f64.NAN)
+        std.slice.fill(mut ends, std.f64.NAN)
+        std.slice.fill(mut codes, 5)
+        return
+    }
+    let o = bde.Options { rtol, atol, atols, h_max, max_steps, max_order, keep_jacobian: kept(keep_jacobian), linear: linear_of(linear), before: before != 0 }
+    let count = codes.len()
+    let (n, own, used, columns, width) = (y.len() / count, p.len() / count, column_which.len(), column_starts.len() - 1, times.len() / count)
+    let Prepared { model, work, parts, jumped, jumped_at } = std.hot.box_take<Prepared>(handle)
+    // The first time, for all threads and all later solves.
+    work.ready(stiff)
+    let dense = Library.new(library)
+    work.linear.large = dense.large
+    jumped.clear()
+    jumped_at.clear()
+    std.slice.fill(mut codes, UNSOLVED)
+    std.slice.fill(mut ends, std.f64.NAN)
+    let all = Vec.new<One>()
+    let record = recorded.len() > 0
+    let shown = if record { model.n } else { n }
+    let limits = recorded.to_vec()
+    let first = y.to_vec()
+    let batch = Batch { count, library: dense, p, column_starts, column_which, column_weights, column_sizes, plan_at, stops, which, amounts, by_time, by_amount, y: first, t0s, t1s, time_counts, times, limits }
+    provide { std.Unsafe } { provide { Callback, Lapack, std.tasks.PoolTasks } {
+        // Four at once can have no columns, and cannot be recorded.
+        all = if !record && used == 0 && bde.use_lanes(stiff, count, work) {
+            bde.solve_in_lanes(count, { i => batch.start(i, model, parts) }, { live, move what, t, u, out => live.answer(parts, what, t, u, mut out) }, { _, move live, move solved => One { live, y: solved.y, saves: solved.saves, report: solved.report } }, o, work)
+        } else {
+            on_all_cores(count, mut work, { i, own_work =>
+                let bde.Start { p: mine, own: live, y: state, t0, t1, saves } = batch.start(i, model, parts)
+                let report = bde.integrate_outside(stiff, mut mine, { move what, t, u, out => live.answer(parts, what, t, u, mut out) }, mut state, t0, t1, o, mut own_work, mut saves)
+                One { live, y: state, saves, report }
+            })
+        }
+    } }
+    // Hand over what came out.
+    let i: u64 = 0
+    for one in move all {
+        copy(mut y[i * n..(i + 1) * n], one.y)
+        let (first, found) = (i * width * shown, one.saves.states.len())
+        copy(mut states[first..first + found], one.saves.states)
+        std.slice.fill(mut states[first + found..first + width * shown], std.f64.NAN)
+        let own = COUNTERS * i
+        codes[i] = tell(one.report, mut ends[i..i + 1], mut counters[own..own + COUNTERS])
+        counters[own + 5] = found / std.num.max(shown, 1)
+        counters[own + 6] = one.live.switches
+        counters[own + 7] = one.live.jumped.len()
+        for j in one.live.jumped { jumped.push(j) }
+        for t in one.live.jumped_at { jumped_at.push(t) }
+        if record { recorded[i] = if codes[i] == 0 || one.report.status == .Stopped { std.hot.box_new_shared(move one) } else { 0 } }
+        i += 1
+    }
+    std.hot.box_put(handle, Prepared { model: move model, work: move work, parts: move parts, jumped: move jumped, jumped_at: move jumped_at })
+}
+
+/// The code of a solve that did not end, as a trap stopped the batch.
+priv const UNSOLVED: i32 = -1
+
+priv fn copy(mut out: [f64], from: [f64]) { for i in 0..from.len() { out[i] = from[i] } }
+
+/// Goes back through solves that were recorded, on all cores. `weights` has the derivatives of a number by each saved state, `first`
+/// gets those by the first state, and `gradient` those by each column. One block for each solve. `codes` gets 0 where there is a result.
+///
+/// `recorded` may have a solve several times, each with weights of its own, as for the rows of a Jacobian. Each time is one way back, the same as
+/// alone, and they share the steps that were recorded.
+@export("bde_model_back")
+pub fn model_back(handle: u64, library: [u64], recorded: [u64], weights: [f64], mut first: [f64], mut gradient: [f64], mut codes: [i32]) {
+    let Prepared { model, work, parts, jumped, jumped_at } = std.hot.box_take<Prepared>(handle)
+    work.linear.large = Library.new(library).large
+    let count = codes.len()
+    let (n, m, width) = (first.len() / count, gradient.len() / count, weights.len() / count)
+    // Each solve once, and which of them every way back belongs to.
+    let (solves, numbers, which) = (Vec.new<One>(), Vec.new<u64>(), Vec.with_capacity<u64>(count))
+    let seen = Map.new<u64, u64>()
+    for number in recorded {
+        if !seen.contains(number) {
+            seen.insert(number, numbers.len())
+            numbers.push(number)
+            solves.push(std.hot.box_take<One>(number))
+        }
+        which.push(seen.get_cloned(number) ?? 0)
+    }
+    let all = Vec.new<(bool, Vec<f64>)>()
+    provide { std.Unsafe } { provide { Callback, Lapack, std.tasks.PoolTasks } {
+        all = on_all_cores(count, mut work, { i, own_work =>
+            // Several threads may read one solve, so each has its own copy of what changes on the way.
+            let live = solves[which[i]].live.clone()
+            let by = Vec.filled(n + m, 0.0f64)
+            let done = back_live(mut live, model, parts, solves[which[i]].saves, weights[i * width..(i + 1) * width], mut by, mut own_work)
+            (done, by)
+        })
+    } }
+    let k: u64 = 0
+    for one in move solves {
+        std.hot.box_put(numbers[k], move one)
+        k += 1
+    }
+    for i in 0..count {
+        copy(mut first[i * n..(i + 1) * n], all[i].1[0..n])
+        copy(mut gradient[i * m..(i + 1) * m], all[i].1[n..n + m])
+        codes[i] = if all[i].0 { 0 } else { 1 }
+    }
+    std.hot.box_put(handle, Prepared { model: move model, work: move work, parts: move parts, jumped: move jumped, jumped_at: move jumped_at })
+}
+
+/// Puts the derivatives by the first state in `by`, and behind them those by each column.
+priv fn back_live(mut live: Live, model: Model, parts: Parts, saves: bde.Saves, weights: [f64], mut by: [f64], mut work: bde.Stiff) -> bool needs { Callback, Lapack } {
+    let n = model.n
+    let own = model.with_plan(parts, live)
+    let first = Vec.filled(n, 0.0f64)
+    // An event may have ended the solve before the last times: those have no state, and no weight.
+    let done = saves.tape.back(mut own, { move what, t, u, out => live.answer(parts, what, t, u, mut out) }, mut work, saves.times, weights[0..saves.states.len()], saves.tape.exact(), mut first, mut by[n..])
+    copy(mut by, first)
+    done
+}
+
+/// Returns 0 if there was no such solve, or it was in use.
+@export("bde_recorded_free")
+pub fn recorded_free(recorded: u64) -> i32 { if std.hot.try_box_drop<One>(recorded) { 1 } else { 0 } }
+
+/// The jumps of the last solve or batch with this handle: the number of each, and its time. Those of a batch come one
+/// solve after another.
+@export("bde_model_jumps")
+pub fn model_jumps(handle: u64, mut which: [u64], mut at: [f64]) {
+    let ready = std.hot.box_take<Prepared>(handle)
+    for i in 0..which.len() {
+        which[i] = ready.jumped[i]
+        at[i] = ready.jumped_at[i]
+    }
+    std.hot.box_put(handle, move ready)
+}

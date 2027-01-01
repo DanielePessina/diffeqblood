@@ -1,0 +1,721 @@
+/// What happens between and after steps: states at the times asked for, events, and stops.
+namespace bde
+
+/// The states at the times `times`, which run in the direction of the solve. State `i` is
+/// `states[i * n..(i + 1) * n]`, and if it is not recorded, the columns are behind each; after an early end there are fewer. `tape` has what is needed to go back.
+pub struct Saves { times: Vec<f64>, states: Vec<f64>, tape: Tape }
+pub fn Saves.none() -> Saves { Saves { times: [], states: [], tape: Tape.new(false) } }
+pub fn Saves.at(times: [f64]) -> Saves { Saves { times: times.to_vec(), states: [], tape: Tape.new(false) } }
+/// Also notes every step, for `Tape.back`.
+pub fn Saves.recorded(times: [f64]) -> Saves { Saves { times: times.to_vec(), states: [], tape: Tape.new(true) } }
+
+@derive(Copy, Eq)
+priv enum After { Go, Changed, Stop }
+
+/// An event function that crosses zero with less than this part of its usual slope in the step only touches it.
+priv const TOUCH: f64 = 1e-6
+/// Where in a step `defect` looks.
+priv const LOOK: f64 = 0.3
+/// An error like `x^2 (1 - x)^2` has its largest value here times its slope at `LOOK`.
+priv const BETWEEN: f64 = 0.37
+
+/// An event lies between the points `a` and `b` of a step, where its function is `ga` and `gb`. No event: `a` is infinite.
+@derive(Copy)
+priv struct Bracket { a: f64, b: f64, ga: f64, gb: f64 }
+/// Where a straight line through both ends is zero.
+priv fn Bracket.guess(f: Bracket) -> f64 { f.a + (f.b - f.a) * (f.ga / (f.ga - f.gb)) }
+priv const NONE: Bracket = Bracket { a: std.f64.INFINITY, b: std.f64.INFINITY, ga: 0.0, gb: 0.0 }
+
+/// Event functions are looked at where this many equal parts of a step begin and end.
+priv const PARTS: u64 = 4
+/// Where to look first for the side of zero that an event function goes to, if it starts at zero.
+priv const JUST: f64 = 0.01
+
+priv struct Track {
+    next: u64
+    /// How many states there are. If sensitivities are solved too, their columns come behind the states.
+    n: u64
+    /// The event functions at the start of a step. 0: not known yet on which side of zero it is, as after its own event.
+    g0: Vec<f64>
+    /// A function that starts at zero has to get further away than this before its side is known.
+    doubt: Vec<f64>
+    /// The model switched because of this function since the solve last started from here.
+    switched: Vec<bool>
+    /// The event functions at the points of the step, one point after another.
+    seen: Vec<f64>
+    gm: Vec<f64>
+    found: Vec<Bracket>
+    /// How many events happened at the end of the last step.
+    count: u64
+    z: Vec<f64>
+    /// The state after a step, and after the model's answer to an event.
+    y: Vec<f64>
+    /// What `defect` leaves.
+    d: Vec<f64>
+    /// For derivatives: the slopes around events and stops, and the time of the last one that can move with the state or a
+    /// parameter.
+    speeds: Speeds
+    /// Infinite: the model switched its equations right there; see `spoiled`.
+    moves: f64
+    /// States inside a step are moved onto the constraints, because the method is not exact enough there. And whether that failed.
+    settles: bool
+    lost: bool
+    /// The time of the last answer. In a DAE its state may break a constraint; before the next answer at this time, `balance` mends that.
+    /// And whether that failed.
+    answered: f64
+    broken: bool
+    /// What each event function reads, see `Problem.event_reads`, the group of each, see `groups`, and the functions in the order of their groups.
+    reads: Pattern
+    group: Vec<u64>
+    order: Vec<u64>
+}
+
+fn Track.new<P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t0: f64, y: [f64]) -> Track {
+    let m = p.events()
+    let n = y.len()
+    let reads = p.event_reads()
+    let group = groups(reads, p.size(), m)
+    let order = Vec.with_capacity<u64>(m)
+    for i in 0..m { order.push(i) }
+    // Sorting keeps the order of equals.
+    order.sort_by({ a, b => group[a].cmp(group[b]) })
+    let k = Track { next: 0, n: p.size(), g0: Vec.filled(m, 0.0f64), doubt: Vec.filled(m, 0.0f64), switched: Vec.filled(m, false), seen: Vec.filled((PARTS + 1) * m, 0.0f64), gm: Vec.filled(m, 0.0f64), found: Vec.filled(m, NONE), count: 0, z: Vec.filled(n, 0.0f64), y: y.to_vec(), d: Vec.filled(p.size(), 0.0f64), speeds: Speeds { massed: false, own: [], span: 0.0, rtol: 0.0, atol: 0.0, atols: [], along: Along.none() }, moves: std.f64.NAN, settles: false, lost: false, answered: std.f64.NAN, broken: false, reads, group, order }
+    // The event functions at the start.
+    if m > 0 { events_at(mut p, ask, t0, y[0..k.n], mut k.g0) }
+    k
+}
+
+/// How often a model may switch its equations in one place before we say that it allows no state there.
+priv const SWITCHES: u64 = 8
+
+/// Moves `y` onto the constraints of a DAE, as `Stiff.settle`. That can carry an event function over zero: a dose
+/// changes `x`, and `z = x^2` follows. The model is then told by `on_side`, and if it switches its equations, `y` is
+/// moved again. A function that is just at zero is left alone here: its side is not known yet, see `sides`.
+///
+/// False if there is no such state, or if each side leads back to the other.
+fn Track.settle<P: Problem>(mut k: Track, mut w: Stiff, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, span: f64, mut y: [f64], o: Options) -> bool {
+    if k.broken { return false }
+    let switched = false
+    // Move the state; again if the model switched its equations.
+    for _ in 0..SWITCHES {
+        if !w.settle(mut p, ask, t, span, mut y, o) { return false }
+        if !w.linear.singular || k.g0.len() == 0 { return true }
+        switched = k.moved_over(mut p, ask, switched, t, y, o)
+        if !switched { return true }
+        // The slope that was used for the last instant was that of other equations.
+        if k.moves == t { k.moves = std.f64.INFINITY }
+    }
+    false
+}
+
+/// The model switched its equations right after the last event or stop, at `t`, so the slope that was used there is wrong, and the
+/// derivatives with it. A recorded solve can go on if it was a stop: only the derivative by its time is lost, and the tape says so.
+@inline(never)
+fn Track.spoiled(mut k: Track, mut tape: Tape, t: f64) -> bool {
+    if k.moves != std.f64.INFINITY { return false }
+    if !tape.lose_time(t) { return true }
+    k.moves = std.f64.NAN
+    false
+}
+
+/// The same at the end of a solve, where the model may have answered an event with a state that breaks a constraint.
+fn Track.settle_end<P: Problem>(mut k: Track, mut w: Stiff, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, status: Status, t: f64, span: f64, mut y: [f64], o: Options) -> bool {
+    if !w.linear.singular || (status != .Success && status != .Stopped) { return true }
+    k.settle(mut w, mut p, ask, t, span, mut y, o)
+}
+
+/// The state went from `k.y` to `y`, which is on the constraints. Tells the model which event functions that moved over
+/// zero, and returns whether it switched. After a move by less than the tolerance they keep the side they had, so that
+/// no crossing is lost or made up; but not if the model has just switched, which can change the functions too.
+priv fn Track.moved_over<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, switched: bool, t: f64, y: [f64], o: Options) -> bool {
+    let n = k.n
+    // How far did the state move?
+    for i in 0..n { k.z[i] = y[i] - k.y[i] }
+    if !switched && scaled_norm(k.z[0..n], y[0..n], y[0..n], o) <= 1.0 { return false }
+    copy(mut k.y[0..n], y)
+    // Which event functions changed sides? Tell the model.
+    events_at(mut p, ask, t, y[0..n], mut k.gm)
+    let again = false
+    for i in 0..k.g0.len() {
+        let (old, new) = (k.g0[i], k.gm[i])
+        if old == 0.0 { continue }
+        k.g0[i] = new
+        if counts(.Both, old, new) && new != 0.0 && on_side(mut p, ask, i, new > 0.0, t, y[0..n]) { again = true }
+    }
+    again
+}
+
+/// Before an answer. If there was another one at this instant, the state of a DAE is first moved onto the constraints, so that each answer
+/// reads a state that the model allows. The solve ends as `Inconsistent` if there is none: then two answers fit only together, and
+/// the model has to give them as one.
+fn Track.balance<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut s: Saves, t: f64) {
+    if !k.speeds.massed || k.answered != t { return }
+    k.jumped(mut p, ask, t)
+    let y = k.y[0..k.n].to_vec()
+    // The solver of `speeds`, as that of the solve still has the last step.
+    let own = std.mem.take(mut k.speeds.own)
+    if own.len() == 0 { own.push(Stiff.new(p)) }
+    let atols = k.speeds.atols.clone()
+    let o = Options { rtol: k.speeds.rtol, atol: k.speeds.atol, atols }
+    k.broken = !k.settle(mut own[0], mut p, ask, t, k.speeds.span, mut y, o)
+    let dae = own[0].linear.singular
+    k.speeds.own = move own
+    if k.broken || !dae { return }
+    k.doubt_more(mut p, ask, t, y)
+    copy(mut k.y[0..k.n], y)
+    // The derivatives follow.
+    if !(Speeds.settle_columns(mut k.speeds, mut p, ask, t, k.n, mut k.y) && s.tape.settled(mut p, ask, mut k.speeds.own[0].linear, t, k.y[0..k.n])) { k.lost = true }
+}
+
+/// The state moves from `k.y` to `y`. For functions that are just at zero, what this changes adds to the doubt.
+priv fn Track.doubt_more<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64]) {
+    if !k.g0.contains(0.0) || k.y[0..k.n] == y[0..k.n] { return }
+    let old = Vec.filled(k.g0.len(), 0.0f64)
+    events_at(mut p, ask, t, k.y[0..k.n], mut old)
+    events_at(mut p, ask, t, y[0..k.n], mut k.gm)
+    for i in 0..k.g0.len() { if k.g0[i] == 0.0 { k.doubt[i] += (k.gm[i] - old[i]).abs() } }
+}
+
+/// The solve starts from `y`, or goes on from there after an event or a stop. In a DAE, `settle` came before this. What
+/// it moved by less than the tolerance is added to the doubt about the functions that are just at zero.
+fn Track.restart<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut s: Saves, dir: f64, t: f64, y: [f64], o: Options) {
+    // Save this state, if its time was asked for.
+    if k.next == 0 { s.states = Vec.with_capacity<f64>(s.times.len() * y.len()) }
+    k.save(mut p, ask, mut s, dir, t, t, y, { _, out => copy(mut out, y) })
+    k.save_after(mut s, t, y, o)
+    k.doubt_more(mut p, ask, t, y)
+    copy(mut k.y, y)
+}
+
+/// Lets the model answer a stop, such as a dose. An event function that this moves over zero makes no event.
+fn Track.stop<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut s: Saves, t: f64, mut y: [f64]) {
+    let n = k.n
+    copy(mut k.y, y)
+    // Ask until the model has nothing more to do at this time.
+    while true {
+        k.balance(mut p, ask, mut s, t)
+        if k.broken { break }
+        // Sensitivities, if there are any, move along with the instant first.
+        let instant: Option<Instant> = if y.len() > n { .Some(Instant.of_stop(mut k.speeds, mut p, ask, t, n, mut k.y)) } else { .None }
+        if instant is .Some(i) { if Instant.moves(i) { k.moved(t) } }
+        if s.tape.before_stop(mut k.speeds, mut p, ask, t, k.y[0..n]) { k.moved(t) }
+        copy(mut k.z, k.y)
+        // The model's answer, such as a dose; then the sensitivities move back.
+        on_stop(mut p, ask, t, k.z[0..n], mut k.y[0..n])
+        if instant is .Some(i) { Instant.done(mut i, mut k.speeds, mut p, ask, t, mut k.y) }
+        s.tape.after(mut k.speeds, mut p, ask, t, k.y[0..n])
+        k.answered = t
+        if p.next_stop(t) != t { break }
+    }
+    // Go on from the changed state.
+    copy(mut y, k.y)
+    k.jumped(mut p, ask, t)
+}
+
+/// The time of this event or stop can move. Keeps what `settle` found out about one before it at the same time; see `spoiled`.
+priv fn Track.moved(mut k: Track, t: f64) { if k.moves != std.f64.INFINITY { k.moves = t } }
+
+/// The model changed the state to `k.y`: event functions are now on the side where that puts them.
+priv fn Track.jumped<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64) {
+    if k.g0.len() == 0 { return }
+    std.slice.fill(mut k.switched, false)
+    // The new sides, except for functions that are just at zero.
+    events_at(mut p, ask, t, k.y[0..k.n], mut k.gm)
+    for i in 0..k.g0.len() { if k.g0[i] != 0.0 { k.g0[i] = k.gm[i] } }
+}
+
+/// The solve came to a point where the event functions are `g`.
+priv fn Track.reached(mut k: Track, g: [f64]) {
+    for i in 0..g.len() { if k.g0[i] != 0.0 || g[i].abs() > k.doubt[i] { k.g0[i] = g[i] } }
+}
+
+/// Saves the states up to `t1`, the end of a step from `t0` where the state is `y1`.
+priv fn Track.save<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut s: Saves, dir: f64, t0: f64, t1: f64, y1: [f64], inside: (f64, mut [f64]) -> ()) {
+    let width = if s.tape.on { k.n } else { y1.len() }
+    // Each saved time up to `t1`: the end state, or a state from inside the step.
+    while k.next < s.times.len() && dir * (s.times[k.next] - t1) <= 0.0 {
+        if s.times[k.next] == t1 {
+            for v in y1[0..width] { s.states.push(v) }
+            s.tape.saved()
+        } else {
+            inside((s.times[k.next] - t0) / (t1 - t0), mut k.z)
+            s.tape.saved_inside()
+            if k.settles {
+                let t = s.times[k.next]
+                if !(Speeds.settle_inside(mut k.speeds, mut p, ask, t, k.n, mut k.z) && s.tape.bind(mut p, ask, mut k.speeds.own[0].linear, t, k.z)) { k.lost = true }
+            }
+            for v in k.z[0..width] { s.states.push(v) }
+        }
+        k.next += 1
+    }
+}
+
+/// What was saved at the instant `t` becomes `y`, the state after all events and stops there; see `Options.before`.
+fn Track.save_after(k: Track, mut s: Saves, t: f64, y: [f64], o: Options) {
+    if o.before { return }
+    let n = if s.tape.on { k.n } else { y.len() }
+    let i = k.next
+    // Overwrite the states saved at this instant.
+    while i > 0 && (s.times[i - 1] - t).abs() <= 1e-14 * t.abs() {
+        i -= 1
+        copy(mut s.states[i * n..(i + 1) * n], y[0..n])
+        s.tape.moved(i)
+    }
+}
+
+/// Whether a state inside this step will be needed, for a saved time or an event. `inside(x)` is the state at
+/// `t0 + x (t1 - t0)`, and `some(x, which, out)` puts only the states `which` in their places, the same to the last bit.
+fn Track.inside<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, s: Saves, dir: f64, t0: f64, t1: f64, y1: [f64], inside: (f64, mut [f64]) -> (), some: (f64, [u64], mut [f64]) -> ()) -> bool {
+    // Is there a saved time inside the step?
+    let saves = k.next < s.times.len() && dir * (s.times[k.next] - t1) < 0.0
+    if k.g0.len() == 0 { return saves }
+    // Is there an event?
+    k.look(mut p, ask, t0, t1, y1, inside, some)
+    for f in k.found { if f.a <= 1.0 { return true } }
+    saves
+}
+
+/// Looks at the event functions along the step, and notes for each where its first event is, if there is one.
+fn Track.look<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t0: f64, t1: f64, y1: [f64], inside: (f64, mut [f64]) -> (), some: (f64, [u64], mut [f64]) -> ()) {
+    let m = k.g0.len()
+    // The start; a function that is zero there is looked at just after it.
+    copy(mut k.seen[0..m], k.g0)
+    if k.g0.contains(0.0) {
+        k.at(mut p, ask, JUST, t0, t1, inside)
+        for i in 0..m { if k.g0[i] == 0.0 { k.seen[i] = k.gm[i] } }
+    }
+    // The points inside the step.
+    for j in 1..PARTS {
+        k.at(mut p, ask, j.to_f64() / PARTS.to_f64(), t0, t1, inside)
+        copy(mut k.seen[j * m..(j + 1) * m], k.gm)
+    }
+    // The end of the step.
+    events_at(mut p, ask, t1, y1[0..k.n], mut k.seen[PARTS * m..(PARTS + 1) * m])
+    // Search for the first event of each function.
+    k.search(mut p, ask, t0, t1, inside, some)
+}
+
+/// Puts the event functions at the point `x` of the step in `gm`.
+@inline
+fn Track.at<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, x: f64, t0: f64, t1: f64, inside: (f64, mut [f64]) -> ()) {
+    inside(x, mut k.z[0..k.n])
+    events_at(mut p, ask, t0 + x * (t1 - t0), k.z[0..k.n], mut k.gm)
+}
+
+/// Point `j` at which event function `i` was looked at, and its value there.
+fn Track.point(k: Track, i: u64, j: u64) -> (f64, f64) {
+    let x = if j == 0 && k.g0[i] == 0.0 { JUST } else { j.to_f64() / PARTS.to_f64() }
+    (x, k.seen[j * k.g0.len() + i])
+}
+
+/// Whether `next_look` would find no event of function `i`, nor a point to look at: it stays on one side of zero, and no parabola through three
+/// neighbouring points turns between them. If that is in doubt, by much more than rounding, the answer is no.
+@overflow(wrap)
+priv fn Track.is_plain(k: Track, i: u64) -> bool {
+    let m = k.g0.len()
+    if k.g0[i] == 0.0 { return false }
+    for j in 0..PARTS { if !(k.seen[j * m + i] * k.seen[(j + 1) * m + i] > 0.0) { return false } }
+    for j in 0..PARTS - 1 {
+        let (a, b, c) = (k.seen[j * m + i], k.seen[(j + 1) * m + i], k.seen[(j + 2) * m + i])
+        // The slopes of the parabola at its ends have the same sign.
+        let (begin, end) = (4.0 * b - 3.0 * a - c, 3.0 * c + a - 4.0 * b)
+        if !(begin * end > 0.0 && begin.abs().min(end.abs()) > 1e-9 * (a.abs() + b.abs() + c.abs())) { return false }
+    }
+    true
+}
+
+/// The search for the first event of function `i` in a step. It follows parabolas, first through a point of the step and its neighbours, to where
+/// the function comes closest to zero between `low` and `high`.
+@derive(Copy)
+priv struct Search {
+    i: u64
+    way: Crossing
+    /// Whether it is known on which side of zero the function started.
+    known: bool
+    /// Where `Track.next_look` goes on.
+    next: u64 = 0
+    /// Three neighbouring points, and the function there.
+    a: f64 = 0.0
+    b: f64 = 0.0
+    c: f64 = 0.0
+    ga: f64 = 0.0
+    gb: f64 = 0.0
+    gc: f64 = 0.0
+    low: f64 = 0.0
+    high: f64 = 0.0
+    rounds: u64 = 0
+    /// Where to look now.
+    x: f64 = 0.0
+}
+
+/// Puts the first event of each function in `found`: between two points on different sides of zero, or where it dips over zero and comes
+/// back before the next point.
+///
+/// Functions of one group read different states, so one call answers for all of them, though each looks at its own point of the step. The
+/// idea is that of A. R. Curtis, M. J. D. Powell and J. K. Reid, IMA Journal of Applied Mathematics 13 (1974), 117, for Jacobians by
+/// differences.
+priv fn Track.search<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t0: f64, t1: f64, inside: (f64, mut [f64]) -> (), some: (f64, [u64], mut [f64]) -> ()) {
+    std.slice.fill(mut k.found, NONE)
+    // The searches of a group that have to look at a point.
+    let open = Vec.new<Search>()
+    for at in 0..k.order.len() {
+        let i = k.order[at]
+        if !k.is_plain(i) {
+            let s = Search { i, way: p.crossing(i), known: k.g0[i] != 0.0 }
+            if k.next_look(mut s) { open.push(s) }
+        }
+        // More functions of this group come.
+        if at + 1 < k.order.len() && k.group[k.order[at + 1]] == k.group[i] { continue }
+        while open.len() > 0 {
+            k.at_each(mut p, ask, open, t0, t1, inside, some)
+            let still: u64 = 0
+            for e in 0..open.len() {
+                let s = open[e]
+                if k.go_on_searching(mut s) {
+                    open[still] = s
+                    still += 1
+                }
+            }
+            open.truncate(still)
+        }
+    }
+}
+
+/// Puts the event functions in `gm`, those of `open` each at its own point.
+priv fn Track.at_each<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, open: [Search], t0: f64, t1: f64, inside: (f64, mut [f64]) -> (), some: (f64, [u64], mut [f64]) -> ()) {
+    if open.len() == 1 {
+        k.at(mut p, ask, open[0].x, t0, t1, inside)
+        return
+    }
+    let t = t0
+    for s in open {
+        let (from, to) = (k.reads.starts[s.i], k.reads.starts[s.i + 1])
+        // The time is the last that a function reads.
+        if to > from && k.reads.rows[to - 1] == k.n {
+            to -= 1
+            t = t0 + s.x * (t1 - t0)
+        }
+        some(s.x, k.reads.rows[from..to], mut k.z)
+    }
+    events_at(mut p, ask, t, k.z[0..k.n], mut k.gm)
+}
+
+/// The function of `s` is in `gm`. Returns whether the search has to look at another point.
+priv fn Track.go_on_searching(mut k: Track, mut s: Search) -> bool {
+    k.found[s.i] = s.see(k.gm[s.i])
+    if k.found[s.i].a <= 1.0 { return false }
+    s.turn() || k.next_look(mut s)
+}
+
+/// Goes on with a search up to the next point where it has to look. False: it is over, and an event is in `found`.
+priv fn Track.next_look(mut k: Track, mut s: Search) -> bool {
+    while s.next < 2 * PARTS {
+        // Two neighbouring points, and the first or the second of them as the middle of a dip.
+        let (j, second) = (s.next / 2, s.next % 2)
+        let (a, ga) = k.point(s.i, j)
+        let (b, gb) = k.point(s.i, j + 1)
+        s.next += 1
+        if second == 0 {
+            // Go on while it is not known on which side the function started.
+            if !s.known && ga.abs() <= k.doubt[s.i] {
+                s.next += 1
+                continue
+            }
+            s.known = true
+            // It crossed zero between them.
+            if counts(s.way, ga, gb) {
+                k.found[s.i] = Bracket { a, b, ga, gb }
+                return false
+            }
+        }
+        // Otherwise, did it dip over zero and come back?
+        let middle = j + second
+        if middle == 0 || middle == PARTS { continue }
+        let (before, here, after) = (k.point(s.i, middle - 1), k.point(s.i, middle), k.point(s.i, middle + 1))
+        s.a = before.0
+        s.b = here.0
+        s.c = after.0
+        s.ga = before.1
+        s.gb = here.1
+        s.gc = after.1
+        s.low = a
+        s.high = b
+        s.rounds = 0
+        if s.turn() { return true }
+    }
+    false
+}
+
+/// Puts in `x` where the parabola turns. False: there is no dip, as that needs all points on the same side, or it was followed far enough.
+priv fn Search.turn(mut s: Search) -> bool {
+    if s.rounds == 3 || !(s.ga * s.gb > 0.0 && s.gb * s.gc > 0.0) { return false }
+    let slope = (s.gb - s.ga) / (s.b - s.a)
+    let bend = ((s.gc - s.gb) / (s.c - s.b) - slope) / (s.c - s.a)
+    let x = 0.5 * (s.a + s.b) - 0.5 * slope / bend
+    s.x = x
+    bend * s.gb > 0.0 && x > s.low && x < s.high && x != s.a && x != s.b && x != s.c
+}
+
+/// The function is `g` at `x`. If it crossed zero, the event is on the way into the dip, or on the way out.
+priv fn Search.see(mut s: Search, g: f64) -> Bracket {
+    // The two points around `x`.
+    if s.x < s.b {
+        s.c = s.b
+        s.gc = s.gb
+    } else {
+        s.a = s.b
+        s.ga = s.gb
+    }
+    s.b = s.x
+    s.gb = g
+    s.rounds += 1
+    if !counts(.Both, s.ga, g) { return NONE }
+    if counts(s.way, s.ga, g) { Bracket { a: s.a, b: s.x, ga: s.ga, gb: g } } else { Bracket { a: s.x, b: s.c, ga: g, gb: s.gc } }
+}
+
+/// Whether `reads` says for each of `m` event functions what it reads, in order, among `n` states and the time.
+priv fn fits(reads: Pattern, n: u64, m: u64) -> bool {
+    if reads.starts.len() != m + 1 { return false }
+    for i in 0..m {
+        let (from, to) = (reads.starts[i], reads.starts[i + 1])
+        if from > to || to > reads.rows.len() { return false }
+        for e in from..to { if reads.rows[e] > n || (e > from && reads.rows[e - 1] >= reads.rows[e]) { return false } }
+    }
+    true
+}
+
+/// A group for each of `m` event functions, so that those of one group read different things: `reads` is that of the model with `n` states. If it
+/// does not say, or nothing that fits, each has its own. Then `reads` is never used.
+fn groups(reads: Pattern, n: u64, m: u64) -> Vec<u64> {
+    let all = Vec.with_capacity<u64>(m)
+    if !fits(reads, n, m) {
+        for i in 0..m { all.push(i) }
+        return all
+    }
+    // For each state and the time, the first group in which nobody reads it.
+    let free = Vec.filled(n + 1, 0u64)
+    for i in 0..m {
+        let own = reads.rows[reads.starts[i]..reads.starts[i + 1]]
+        let group: u64 = 0
+        for state in own { group = std.num.max(group, free[state]) }
+        for state in own { free[state] = group + 1 }
+        all.push(group)
+    }
+    all
+}
+
+/// The states inside a step are a polynomial `u`, and nothing in the step control says how good it is. Puts in
+/// `d` by how much it misses the equation, `M u' - f(t, u)`, at `LOOK`, where `u'` is `slope`. Takes one evaluation.
+///
+/// If the error of `u` is `e`, this is about `M e' - J e`. Solving with the matrix `c M - J` of the method then
+/// gives `e` where `J` is large, and `e' / c` where it is small; see `BETWEEN`.
+fn Track.defect<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, l: Linear, t0: f64, h: f64, inside: (f64, mut [f64]) -> (), slope: [f64]) {
+    let n = k.n
+    // f at that point, and how much the equation is missed by.
+    inside(LOOK, mut k.z[0..n])
+    rhs(mut p, ask, t0 + LOOK * h, k.z[0..n], mut k.d)
+    l.mass_times(slope, mut k.z[0..n])
+    for i in 0..n { k.d[i] = k.z[i] - k.d[i] }
+}
+
+/// The end of a step from `t0` to `t1` that was good: goes to the first events that `inside` found in it, and lets the
+/// model answer them. Returns the time to go on from; `state` has the state there. Without events that is `y1`, and nobody needs a copy.
+fn Track.step<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut s: Saves, dir: f64, t0: f64, t1: f64, y1: [f64], inside: (f64, mut [f64]) -> ()) -> (After, f64) {
+    let m = k.g0.len()
+    if m > 0 {
+        // Did a function that started at zero take a side, and did the model switch?
+        let turn = if k.g0.contains(0.0) { k.sides(mut p, ask, t0) } else { std.f64.INFINITY }
+        // It switched: make the step again from its start.
+        if turn == 0.0 {
+            k.count = 0
+            if k.moves == t0 { k.moves = std.f64.INFINITY }
+            return (.Changed, t0)
+        }
+        // Go to the first event, if there is one.
+        let end = k.first_events(mut p, ask, t0, t1, inside).min(turn)
+        if end <= 1.0 { return k.answer(mut p, ask, mut s, dir, end, t0, t1, y1, inside) }
+        k.reached(k.seen[PARTS * m..(PARTS + 1) * m].to_vec())
+        copy(mut k.y, y1)
+    }
+    // No event: go to the end of the step.
+    k.save(mut p, ask, mut s, dir, t0, t1, y1, inside)
+    (.Go, t1)
+}
+
+/// Puts in `y` the state after `step`, whose step ended with `y1`.
+@inline
+fn Track.state(k: Track, y1: [f64], mut y: [f64]) { if k.g0.len() == 0 { copy(mut y, y1[0..y.len()]) } else { copy(mut y, k.y) } }
+
+/// Tells the model on which side of zero the functions went that were zero at `t0`. Returns the point of the step to
+/// go on from if the model switched because of that, otherwise infinity.
+///
+/// That is the start of the step, as it was made with the wrong equations. But not if the new equations have no
+/// finite slope there, such as `log(x)` at 0, or if they send the function back to the other side: then the solve
+/// goes on from where the side was seen, or it would never get away from `t0`.
+priv fn Track.sides<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t0: f64) -> f64 {
+    let known = Vec.with_capacity<bool>(k.g0.len())
+    for g in k.g0 { known.push(g != 0.0) }
+    // Look along the step, point by point.
+    for j in 0..=PARTS {
+        let seen_at = std.f64.INFINITY
+        let again = false
+        // Which functions have now left zero? Tell the model.
+        for i in 0..known.len() {
+            let (x, g) = k.point(i, j)
+            if known[i] || !(g.abs() > k.doubt[i]) { continue }
+            known[i] = true
+            if on_side(mut p, ask, i, g > 0.0, t0, k.y[0..k.n]) {
+                seen_at = x
+                again = again || k.switched[i]
+                k.switched[i] = true
+            }
+        }
+        // The model did not switch here: look further.
+        if seen_at > 1.0 { continue }
+        // Go back to the start if the new equations work there, otherwise go on from here.
+        rhs(mut p, ask, t0, k.y[0..k.n], mut k.d)
+        return if again || !all_finite(k.d) { seen_at } else { 0.0 }
+    }
+    std.f64.INFINITY
+}
+
+/// The point of the step where the first events are, or infinity. These are all events with `a` up to there: what
+/// lies within rounding of the first event counts as the same instant.
+priv fn Track.first_events<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t0: f64, t1: f64, inside: (f64, mut [f64]) -> ()) -> f64 {
+    // The precision that rounding allows, and what counts as the same instant.
+    let small = 4.0 * std.f64.EPSILON * (t0.abs().max(t1.abs()) / (t1 - t0).abs()).max(1.0)
+    let same = 8.0 * small
+    // Which functions have an event in this step.
+    let open = Vec.new<u64>()
+    for i in 0..k.found.len() { if k.found[i].a <= 1.0 { open.push(i) } }
+    if open.len() == 0 { return std.f64.INFINITY }
+    // Pin down the one that looks like the first, then drop those that come later, and so on. So of many events, few have to be pinned.
+    let first = std.f64.INFINITY
+    while open.len() > 0 {
+        let i = k.take_first(mut open)
+        k.found[i] = k.pin(mut p, ask, i, k.found[i], small, t0, t1, inside)
+        first = first.min(k.found[i].b)
+        if open.len() == 0 { break }
+        k.start_later(mut p, ask, open, first + 1.5 * same, t0, t1, inside)
+        let left: u64 = 0
+        for e in 0..open.len() {
+            if k.found[open[e]].a > first + same { continue }
+            open[left] = open[e]
+            left += 1
+        }
+        open.truncate(left)
+    }
+    // Take along the others at the same instant.
+    let end = first
+    for f in k.found { if f.b <= first + same { end = end.max(f.b) } }
+    // Almost at the end of the step is at the end.
+    if end <= 1.0 && end >= 1.0 - same { 1.0 } else { end }
+}
+
+/// Takes the number of the event out of `open` that looks like the first.
+priv fn Track.take_first(k: Track, mut open: Vec<u64>) -> u64 {
+    let best: u64 = 0
+    for e in 1..open.len() { if k.found[open[e]].guess() < k.found[open[best]].guess() { best = e } }
+    let i = open[best]
+    open[best] = open[open.len() - 1]
+    open.truncate(open.len() - 1)
+    i
+}
+
+/// Looks at the point `x`, just behind an event. Brackets of `open` whose function has not crossed zero there begin at `x` from now on.
+priv fn Track.start_later<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, open: [u64], x: f64, t0: f64, t1: f64, inside: (f64, mut [f64]) -> ()) {
+    let any = false
+    for i in open { any = any || (k.found[i].a < x && x < k.found[i].b) }
+    if !any { return }
+    k.at(mut p, ask, x, t0, t1, inside)
+    for i in open {
+        let (f, g) = (k.found[i], k.gm[i])
+        if f.a < x && x < f.b && f.ga * g > 0.0 { k.found[i] = Bracket { a: x, b: f.b, ga: g, gb: f.gb } }
+    }
+}
+
+/// Closes a bracket to the width `small`: regula falsi with the change of Illinois.
+priv fn Track.pin<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, i: u64, f: Bracket, small: f64, t0: f64, t1: f64, inside: (f64, mut [f64]) -> ()) -> Bracket {
+    let (a, b, ga, gb) = (f.a, f.b, f.ga, f.gb)
+    for round in 0u64..100 {
+        // Exactly zero, or close enough: done.
+        if gb == 0.0 { return Bracket { a: b, b, ga, gb } }
+        if b - a <= small { break }
+        // Next, look where a straight line through both ends is zero.
+        let x = b - gb * (b - a) / (gb - ga)
+        // Near an end, step a little over the zero, so that both ends close in.
+        x = x.clamp(a + 0.5 * small, b - 0.5 * small)
+        // Now and then take the middle, in case that is slow.
+        if round % 8 == 7 { x = 0.5 * (a + b) }
+        k.at(mut p, ask, x, t0, t1, inside)
+        let g = k.gm[i]
+        // Keep the part with the crossing in it.
+        if counts(.Both, f.ga, g) {
+            b = x
+            gb = g
+            ga *= 0.5
+        } else {
+            a = x
+            ga = g
+            gb *= 0.5
+        }
+    }
+    Bracket { a, b, ga, gb }
+}
+
+/// Goes to the point `end` of the step, and lets the model answer the events there.
+priv fn Track.answer<P: Problem>(mut k: Track, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut s: Saves, dir: f64, end: f64, t0: f64, t1: f64, y1: [f64], inside: (f64, mut [f64]) -> ()) -> (After, f64) {
+    // The time and the state of the event. Save the states up to there.
+    let te = if end == 1.0 { t1 } else { t0 + end * (t1 - t0) }
+    if end == 1.0 { copy(mut k.y, y1) } else { inside(end, mut k.y) }
+    if k.settles && end != 1.0 {
+        if !(Speeds.settle_inside(mut k.speeds, mut p, ask, te, k.n, mut k.y) && s.tape.settled(mut p, ask, mut k.speeds.own[0].linear, te, k.y)) { k.lost = true }
+    }
+    k.save(mut p, ask, mut s, dir, t0, te, k.y.clone(), { x, out => inside(x * end, mut out) })
+    // The event functions there.
+    events_at(mut p, ask, te, k.y[0..k.n], mut k.gm)
+    k.reached(k.gm.clone())
+    let more = true
+    k.count = 0
+    // These functions are at zero now; their next side is not known yet.
+    for i in 0..k.g0.len() {
+        if k.found[i].a > end { continue }
+        k.count += 1
+        k.g0[i] = 0.0
+        k.doubt[i] = k.gm[i].abs()
+    }
+    // Answer all events at this instant, one after the other.
+    for i in 0..k.g0.len() {
+        if k.found[i].a > end { continue }
+        k.balance(mut p, ask, mut s, te)
+        if k.broken { break }
+        // Sensitivities, if there are any, move along with the instant first.
+        let least = TOUCH * k.largest(i) / (t1 - t0).abs()
+        let instant: Option<Instant> = if k.y.len() > k.n { .Some(Instant.of_event(mut k.speeds, mut p, ask, i, te, k.n, least, mut k.y)) } else { .None }
+        k.moved(te)
+        s.tape.before_event(mut k.speeds, mut p, ask, i, te, least, k.y[0..k.n])
+        copy(mut k.z, k.y)
+        // The model may change the state, or end the solve.
+        if !on_event(mut p, ask, i, te, k.z[0..k.n], mut k.y[0..k.n]) { more = false }
+        // The sensitivities move back.
+        if instant is .Some(at) { Instant.done(mut at, mut k.speeds, mut p, ask, te, mut k.y) }
+        s.tape.after(mut k.speeds, mut p, ask, te, k.y[0..k.n])
+        k.answered = te
+    }
+    // See on which side the answers put the event functions.
+    k.jumped(mut p, ask, te)
+    (if more { After.Changed } else { After.Stop }, te)
+}
+
+/// The largest size of event function `i` in the step.
+priv fn Track.largest(k: Track, i: u64) -> f64 {
+    let most = 0.0f64
+    for j in 0..=PARTS { most = most.max(k.point(i, j).1.abs()) }
+    most
+}
+
+/// Whether going from `a` to `b` is an event.
+@inline
+priv fn counts(way: Crossing, a: f64, b: f64) -> bool {
+    (way != .Down && a < 0.0 && b >= 0.0) || (way != .Up && a > 0.0 && b <= 0.0)
+}

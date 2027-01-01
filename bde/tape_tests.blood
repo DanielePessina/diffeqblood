@@ -1,0 +1,330 @@
+/// The way back against exact solutions, against the columns of the way forward, and against what must hold exactly.
+namespace bde
+
+/// Solves from `t0` to `t1`, and goes back. Returns the derivatives of the sum of `weights` times the saved states, by
+/// the first state and then by the parameters. A tape that stores the matrices must give the same as one that computes them again.
+priv fn there_and_back<P: Problem + std.Clone>(method: Method, move p: P, y0: [f64], t0: f64, t1: f64, tol: f64, times: [f64], weights: [f64]) -> Vec<f64> {
+    let stored = one_way_back(method, p.clone(), y0, t0, t1, tol, times, weights, false)
+    let again = one_way_back(method, move p, y0, t0, t1, tol, times, weights, true)
+    for i in 0..stored.len() { assert stored[i].is_nan() == again[i].is_nan() && (stored[i].is_nan() || (stored[i] - again[i]).abs() <= 1e-12 * stored[i].abs()) }
+    again
+}
+
+priv fn one_way_back<P: Problem>(method: Method, move p: P, y0: [f64], t0: f64, t1: f64, tol: f64, times: [f64], weights: [f64], again: bool) -> Vec<f64> {
+    let y = y0.to_vec()
+    let w = Stiff.new(p)
+    let saves = Saves.recorded(times)
+    saves.tape.again = again
+    let r = integrate(method, mut p, mut y, t0, t1, Options { rtol: tol, atol: tol }, mut w, mut saves)
+    assert r.status == .Success || r.status == .Stopped
+    let first = Vec.filled(y.len(), 0.0f64)
+    let gradient = Vec.filled(p.parameters(), 0.0f64)
+    assert saves.tape.back(mut p, never, mut w, times, weights, 1e-14, mut first, mut gradient)
+    for v in gradient { first.push(v) }
+    first
+}
+
+test "back through a lag time, and an infusion that ends at a parameter" {
+    let times: Vec<f64> = [0.5, 1.3, 2.7, 4.0]
+    let weights: Vec<f64> = [1.0, -2.0, 0.5, 3.0]
+    // The dose during the infusion, after it, and at the very moment it ends.
+    for (stop, lag) in [(2.0f64, 1.0f64), (1.0, 2.0), (1.0, 1.0)] {
+        let p: Vec<f64> = [0.7, 30.0, stop, lag, 0.4, 5.0]
+        for tol in [1e-5f64, 1e-8] {
+            let found = there_and_back(.Bdf, Infusion { p: p.clone(), runs: true, given: false }, [5.0], 0.0, 4.0, tol, times, weights)
+            let exact = columns_of({ q =>
+                let sum = 0.0
+                for i in 0..times.len() { sum += weights[i] * infusion_exact(times[i], q) }
+                sum
+            }, p)
+            // The last parameter is the start.
+            assert (found[0] - exact[5]).abs() * p[5] < 1e4 * tol + 1e-7
+            for j in 0u64..5 { assert (found[1 + j] - exact[j]).abs() * p[j] < 1e4 * tol + 1e-7 }
+        }
+    }
+}
+
+test "back through events that the state causes" {
+    let p: Vec<f64> = [0.9, 0.5, 1.5, 0.8]
+    let times: Vec<f64> = [1.0, 2.2, 5.0]
+    for i in 0u64..3 {
+        let weights = Vec.filled(3, 0.0f64)
+        weights[i] = 1.0
+        let found = there_and_back(.Bdf, Refill { p: p.clone(), count: 0 }, [2.0], 0.0, 5.0, 1e-8, times, weights)
+        let exact = columns_of({ q => refill_exact(times[i], q) }, p)
+        for j in 0u64..4 { assert (found[1 + j] - exact[j]).abs() < 1e-5 }
+    }
+}
+
+test "back through a stiff problem, against the columns" {
+    let p = Rates { k: [0.04, 1e4, 3e7] }
+    let times: Vec<f64> = [1e-3, 0.4, 40.0, 400.0]
+    let y = Vec.filled(12, 0.0f64)
+    y[0] = 1.0
+    let (_, columns) = run_with_columns(.Bdf, p, mut y, 400.0, 1e-9, times)
+    for at in 0u64..4 {
+        for i in 0u64..3 {
+            let weights = Vec.filled(12, 0.0f64)
+            weights[3 * at + i] = 1.0
+            let found = there_and_back(.Bdf, p, [1.0, 0.0, 0.0], 0.0, 400.0, 1e-9, times, weights)
+            for j in 0u64..3 { assert (found[3 + j] - columns[12 * at + 3 * (j + 1) + i]).abs() * p.k[j] < 1e-6 }
+        }
+    }
+}
+
+test "back through a solve that went backwards in time" {
+    let found = there_and_back(.Bdf, Quiet { p: 1.0 }, [2.0], 0.0, -3.0, 1e-9, [-1.0, -3.0], [0.0, 1.0])
+    assert (found[0] - (-3.0f64).exp()).abs() < 1e-6
+}
+
+/// `u' = -900 (u - v cos t)`, `v' = u - 2 v + p0 sin t`, and a dose `p1` into `v` at time 1. Two more parameters are the start.
+@derive(Copy)
+priv struct Straight { p: [f64; 4], given: bool }
+impl Problem for Straight {
+    fn size(p: Straight) -> u64 { 2 }
+    fn rhs(mut p: Straight, t: f64, y: [f64], mut out: [f64]) {
+        out[0] = -900.0 * (y[0] - y[1] * t.cos())
+        out[1] = y[0] - 2.0 * y[1] + p.p[0] * t.sin()
+    }
+    fn jacobian(mut p: Straight, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = -900.0
+        out[1] = 1.0
+        out[2] = 900.0 * t.cos()
+        out[3] = -2.0
+        true
+    }
+    fn time_slope(mut p: Straight, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = -900.0 * y[1] * t.sin()
+        out[1] = p.p[0] * t.cos()
+        true
+    }
+    fn curve_pattern(p: Straight) -> Pattern { Pattern { starts: [0, 0, 1], rows: [0] } }
+    fn curve(mut p: Straight, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool {
+        out[0] = -900.0 * tau * t.sin()
+        true
+    }
+    fn curve_parameter_pattern(p: Straight) -> Pattern { p.parameter_pattern() }
+    fn curve_by_parameters(mut p: Straight, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool {
+        out[0] = tau * t.cos()
+        true
+    }
+    fn next_stop(p: Straight, t: f64) -> f64 { if p.given { std.f64.INFINITY } else { 1.0 } }
+    fn on_stop(mut p: Straight, t: f64, mut y: [f64]) {
+        y[1] += p.p[1]
+        p.given = true
+    }
+    fn memory_size(p: Straight) -> Option<u64> { .Some(0) }
+    fn parameters(p: Straight) -> u64 { 4 }
+    fn parameter_pattern(p: Straight) -> Pattern { Pattern { starts: [0, 1, 1, 1, 1], rows: [1] } }
+    fn by_parameters(mut p: Straight, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = t.sin()
+        true
+    }
+    fn after_stop(mut p: Straight, t: f64, y: [f64], shift: [f64], mut columns: [f64]) { columns[3] += 1.0 }
+    fn back_stop(mut p: Straight, i: u64, t: f64, y: [f64], mut by: [f64], mut gradient: [f64]) -> f64 {
+        gradient[1] += by[1]
+        0.0
+    }
+}
+
+/// `y' = -y` from 0. At the time `p`, `t` is added to `y`: by a stop, or by an event.
+@derive(Copy)
+priv struct Late { p: f64, stops: bool, done: bool }
+impl Problem for Late {
+    fn size(p: Late) -> u64 { 1 }
+    fn rhs(mut p: Late, t: f64, y: [f64], mut out: [f64]) { out[0] = -y[0] }
+    fn jacobian(mut p: Late, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = -1.0
+        true
+    }
+    fn autonomous(p: Late) -> bool { true }
+    fn curve(mut p: Late, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool { true }
+    fn curve_by_parameters(mut p: Late, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool { true }
+    fn events(p: Late) -> u64 { if p.stops { 0 } else { 1 } }
+    fn event(mut p: Late, t: f64, y: [f64], mut out: [f64]) { out[0] = t - p.p }
+    fn on_event(mut p: Late, i: u64, t: f64, mut y: [f64]) -> bool {
+        y[0] += t
+        true
+    }
+    fn next_stop(p: Late, t: f64) -> f64 { if p.stops && !p.done { p.p } else { std.f64.INFINITY } }
+    fn on_stop(mut p: Late, t: f64, mut y: [f64]) {
+        y[0] += t
+        p.done = true
+    }
+    fn memory_size(p: Late) -> Option<u64> { .Some(0) }
+    fn parameters(p: Late) -> u64 { 1 }
+    fn parameter_pattern(p: Late) -> Pattern { Pattern { starts: [0, 0], rows: [] } }
+    fn by_parameters(mut p: Late, t: f64, y: [f64], mut out: [f64]) -> bool { true }
+    fn event_slope(mut p: Late, i: u64, t: f64, y: [f64], mut out: [f64]) {
+        out[0] = 1.0
+        out[1] = 0.0
+        out[2] = -1.0
+    }
+    fn stop_slope(mut p: Late, t: f64, mut out: [f64]) { out[0] = 1.0 }
+    fn back_event(mut p: Late, i: u64, t: f64, y: [f64], mut by: [f64], mut gradient: [f64]) -> f64 { by[0] }
+    fn back_stop(mut p: Late, i: u64, t: f64, y: [f64], mut by: [f64], mut gradient: [f64]) -> f64 { by[0] }
+}
+
+test "back through a jump whose size depends on its time" {
+    // `y = p exp(p - t)` after the jump.
+    for stops in [true, false] {
+        for p in [0.5f64, 1.5] {
+            let found = there_and_back(.Bdf, Late { p, stops, done: false }, [0.0], 0.0, 2.0, 1e-9, [2.0], [1.0])
+            assert (found[1] - (1.0 + p) * (p - 2.0).exp()).abs() < 1e-7
+        }
+    }
+}
+
+test "a tape can be used again, and says so if a solve cannot be noted" {
+    let p = Rates { k: [0.04, 1e4, 3e7] }
+    let o = Options { rtol: 1e-6, atol: 1e-9 }
+    let w = Stiff.new(p)
+    let saves = Saves.recorded([1.0])
+    let found = Vec.new<Vec<f64>>()
+    for _ in 0u64..2 {
+        let y: Vec<f64> = [1.0, 0.0, 0.0]
+        assert integrate(.Bdf, mut p, mut y, 0.0, 1.0, o, mut w, mut saves).status == .Success
+        let (first, gradient) = (Vec.filled(3, 0.0f64), Vec.filled(3, 0.0f64))
+        assert saves.tape.back(mut p, never, mut w, [1.0], [1.0, 0.0, 0.0], 1e-12, mut first, mut gradient)
+        found.push(move gradient)
+    }
+    assert found[0] == found[1]
+    // The first model does not know its derivatives by the parameters, the second one has no second derivatives.
+    for (knows, method) in [(false, Method.Bdf), (true, .Rodas5P)] {
+        let y: Vec<f64> = [0.0]
+        let flat = Flat { knows }
+        let small = Stiff.new(flat)
+        assert integrate(method, mut flat, mut y, 0.0, 2.0, o, mut small, mut saves).status == .NoSensitivities
+    }
+}
+
+/// A tank with `x' = p0 - p1 x` while the valve is open, and `x' = p0` while it is shut. It opens when `x` rises to 2 and shuts when `x` falls
+/// to 1. So J changes with the state. The model says so only with `says`. With `dae`, the flow is a state, held by `0 = z - p1 x`.
+@derive(Copy)
+priv struct Valve { p: [f64; 2], open: bool, says: bool, dae: bool }
+impl Problem for Valve {
+    fn size(p: Valve) -> u64 { 2 }
+    fn rhs(mut p: Valve, t: f64, y: [f64], mut out: [f64]) {
+        let flow = if p.dae { y[1] } else { p.p[1] * y[0] }
+        out[0] = p.p[0] - (if p.open { flow } else { 0.0 })
+        out[1] = if p.dae { y[1] - p.p[1] * y[0] } else { 0.0 }
+    }
+    fn jacobian(mut p: Valve, t: f64, y: [f64], mut out: [f64]) -> bool {
+        std.slice.fill(mut out, 0.0)
+        if p.open { out[if p.dae { 2 } else { 0 }] = if p.dae { -1.0 } else { -p.p[1] } }
+        if p.dae {
+            out[1] = -p.p[1]
+            out[3] = 1.0
+        }
+        true
+    }
+    fn mass(p: Valve, mut out: [f64]) -> bool {
+        std.slice.fill(mut out, 0.0)
+        out[0] = 1.0
+        p.dae
+    }
+    fn autonomous(p: Valve) -> bool { true }
+    fn curve(mut p: Valve, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool { true }
+    fn curve_parameter_pattern(p: Valve) -> Pattern { p.parameter_pattern() }
+    fn curve_by_parameters(mut p: Valve, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool {
+        out[0] = 0.0
+        out[1] = if p.open && !p.dae { -k[0] } else { 0.0 }
+        out[2] = if p.dae { -k[0] } else { 0.0 }
+        true
+    }
+    fn parameters(p: Valve) -> u64 { 2 }
+    fn parameter_pattern(p: Valve) -> Pattern { Pattern { starts: [0, 1, 3], rows: [0, 0, 1] } }
+    fn by_parameters(mut p: Valve, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = 1.0
+        out[1] = if p.open && !p.dae { -y[0] } else { 0.0 }
+        out[2] = if p.dae { -y[0] } else { 0.0 }
+        true
+    }
+    fn events(p: Valve) -> u64 { 2 }
+    fn event(mut p: Valve, t: f64, y: [f64], mut out: [f64]) {
+        out[0] = y[0] - 2.0
+        out[1] = 1.0 - y[0]
+    }
+    fn crossing(p: Valve, i: u64) -> Crossing { .Up }
+    fn event_slope(mut p: Valve, i: u64, t: f64, y: [f64], mut out: [f64]) {
+        std.slice.fill(mut out, 0.0)
+        out[1] = if i == 0 { 1.0 } else { -1.0 }
+    }
+    fn on_event(mut p: Valve, i: u64, t: f64, mut y: [f64]) -> bool {
+        p.open = i == 0
+        true
+    }
+    fn memory_size(p: Valve) -> Option<u64> { if p.says { .Some(1) } else { .None } }
+    fn memory(p: Valve, mut out: [f64]) { out[0] = if p.open { 1.0 } else { 0.0 } }
+    fn recall(mut p: Valve, from: [f64]) { p.open = from[0] > 0.0 }
+}
+
+test "the way back puts a switch as it was, or has the matrices if the model does not tell" {
+    for method in ALL { for dae in [false, true] {
+        if dae && !is_one_of(method, FOR_DAES) { continue }
+        let model = Valve { p: [1.0, 2.0], open: false, says: true, dae }
+        let y0: [f64; 2] = [0.5, if dae { 1.0 } else { 0.0 }]
+        // The valve opens at 1.5, and turns some more times until 8.
+        let times: Vec<f64> = [1.0, 2.0, 8.0]
+        let weights: Vec<f64> = [1.0, 0.0, -2.0, 0.0, 3.0, 0.0]
+        let told = there_and_back(method, model, y0, 0.0, 8.0, 1e-7, times, weights)
+        model.says = false
+        assert told == there_and_back(method, model, y0, 0.0, 8.0, 1e-7, times, weights)
+        for says in [false, true] {
+            let p = model
+            p.says = says
+            let w = Stiff.new(p)
+            let saves = Saves.recorded(times)
+            let y = y0.to_vec()
+            assert integrate(method, mut p, mut y, 0.0, 8.0, Options {}, mut w, mut saves).events > 3
+            assert saves.tape.again == says && (saves.tape.jac.len() == 0) == says && (saves.tape.curves.by_y.len() == 0 || !says)
+            // The model is left as the solve left it.
+            let open = p.open
+            let (first, gradient) = (Vec.filled(2u64, 0.0f64), Vec.filled(2u64, 0.0f64))
+            assert saves.tape.back(mut p, never, mut w, times, weights, 1e-14, mut first, mut gradient)
+            assert p.open == open
+        }
+    } }
+}
+
+/// `sum_j along_j dy/dp_j` at the end by the column that goes along, and the same by the way back over the same steps.
+priv fn along_and_back<P: Problem>(method: Method, move p: P, y0: [f64], t1: f64, along: [f64]) {
+    let n = y0.len()
+    let w = Stiff.new(p)
+    let times: Vec<f64> = [t1 / 2.0, t1]
+    let saves = Saves.recorded(times)
+    saves.tape.along = along.to_vec()
+    let y = Vec.filled(2 * n, 0.0f64)
+    for i in 0..n { y[i] = y0[i] }
+    assert integrate(method, mut p, mut y, 0.0, t1, Options { rtol: 1e-7, atol: 1e-10 }, mut w, mut saves).status == .Success
+    // The saved states have no column.
+    assert saves.states.len() == 2 * n
+    for i in 0..n {
+        let weights = Vec.filled(2 * n, 0.0f64)
+        weights[n + i] = 1.0
+        let (first, gradient) = (Vec.filled(n, 0.0f64), Vec.filled(along.len(), 0.0f64))
+        assert saves.tape.back(mut p, never, mut w, times, weights, 1e-14, mut first, mut gradient)
+        let sum = 0.0
+        for j in 0..along.len() { sum += along[j] * gradient[j] }
+        assert (y[n + i] - sum).abs() < 1e-6 * (1e-3 + sum.abs())
+    }
+}
+
+test "the column that goes along is the sum of what the way back finds" {
+    for method in ALL {
+        along_and_back(method, Rates { k: [0.04, 1e4, 3e7] }, [1.0, 0.0, 0.0], 40.0, [0.04, -1e4, 3e7])
+        // Three events before the end, whose times move too.
+        along_and_back(method, Refill { p: [0.9, 0.5, 1.5, 0.8], count: 0 }, [2.0], 5.0, [0.9, -0.5, 1.5, -0.8])
+    }
+}
+
+test "a direction needs a number for each parameter" {
+    let p = Rates { k: [0.04, 1e4, 3e7] }
+    let w = Stiff.new(p)
+    let saves = Saves.recorded([1.0])
+    for (many, right) in [(2u64, Status.BadInput), (3, .Success)] {
+        saves.tape.along = Vec.filled(many, 1.0f64)
+        let y: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        assert integrate(.Bdf, mut p, mut y, 0.0, 1.0, Options { rtol: 1e-6, atol: 1e-9 }, mut w, mut saves).status == right
+    }
+}

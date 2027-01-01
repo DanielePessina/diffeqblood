@@ -1,0 +1,579 @@
+/// GMRES: solves `(I - c J) x = b` with products by `J` only, without factors.
+///
+/// Each product adds a direction to the space spanned by `b, J b, J J b, ..`, and `x` is the best vector in it:
+/// Y. Saad and M. H. Schultz, SIAM Journal on Scientific and Statistical Computing 7 (1986), 856. How to use it in Newton's
+/// method, with the norm of the error test and a tolerance that follows from it: P. N. Brown and A. C. Hindmarsh, Applied
+/// Mathematics and Computation 31 (1989), 40.
+///
+/// The space is the same for `J` as for `I - c J`, so it is built from `J` alone. And `J` is only ever multiplied, so a difference of two `f` can
+/// stand for a product, and then nobody has to make `J`: see `Near`.
+///
+/// The directions are in single precision: they take most of the memory, and reading them takes much of the time. The solution stays as good as
+/// asked, as everything it is judged by is in double precision: N. Lindquist, P. Luszczek and J. Dongarra, IEEE Transactions on Parallel and
+/// Distributed Systems 33 (2022), 1027.
+namespace bde
+
+/// The most directions. A system that needs more is a failure: the caller has something better to do than to restart.
+const DIRECTIONS: u64 = 30
+
+/// A round goes on until this part of its right side is left, and not further. Single precision has seven digits, and the closer the solution, the
+/// less perpendicular the directions.
+priv const DEEPEST: f64 = 1e-5
+
+/// If less than this part of a product is new, most of the new direction is rounding, and not perpendicular to the others. Then what lies along them is
+/// taken away once more: J. W. Daniel, W. B. Gragg, L. Kaufman and G. W. Stewart, Mathematics of Computation 30 (1976), 772.
+priv const AGAIN: f64 = 0.1
+
+/// `J` by rows, which makes a product faster than by columns.
+struct ByRows {
+    starts: Vec<u64>
+    columns: Vec<u32>
+    values: Vec<f64>
+    /// Where each value is in the order by columns.
+    from: Vec<u32>
+    /// Where the length of the rows changes, from the first row to the end.
+    runs: Vec<u64>
+}
+
+fn ByRows.none() -> ByRows { ByRows { starts: [], columns: [], values: [], from: [], runs: [] } }
+
+fn ByRows.new(n: u64, p: Pattern) -> ByRows {
+    let starts = Vec.filled(n + 1, 0u64)
+    for r in p.rows { starts[r + 1] += 1 }
+    for i in 0..n { starts[i + 1] += starts[i] }
+    let next = starts.clone()
+    let columns = Vec.filled(p.rows.len(), 0u32)
+    let from = columns.clone()
+    for j in 0..n {
+        for e in p.starts[j]..p.starts[j + 1] {
+            let at = next[p.rows[e]]
+            columns[at] = j.to_u32()
+            from[at] = e.to_u32()
+            next[p.rows[e]] = at + 1
+        }
+    }
+    let runs: Vec<u64> = []
+    for i in 0..n { if i == 0 || starts[i + 1] - starts[i] != starts[i] - starts[i - 1] { runs.push(i) } }
+    runs.push(n)
+    ByRows { starts, columns, values: Vec.filled(from.len(), 0.0f64), from, runs }
+}
+
+/// Takes over the Jacobian in `l`.
+@overflow(wrap)
+fn ByRows.renew(mut m: ByRows, l: Linear) {
+    if m.starts.len() != l.n + 1 || m.from.len() != l.jac.len() { m = ByRows.new(l.n, l.model) }
+    for e in 0..m.values.len() { m.values[e] = l.jac[m.from[e].to_u64()] }
+}
+
+/// `out = J x` for 4, 8 or 16 columns side by side. Each row is summed up in registers.
+fn ByRows.times_many(m: ByRows, sides: u64, x: [f64], mut out: [f64]) {
+    match sides {
+        4 => times_side_by_side(1, m.starts, m.columns, m.values, x, mut out)
+        8 => times_side_by_side(2, m.starts, m.columns, m.values, x, mut out)
+        _ => times_side_by_side(4, m.starts, m.columns, m.values, x, mut out)
+    }
+}
+
+/// The same for `4 q` columns.
+@inline(always) @overflow(wrap)
+priv fn times_side_by_side(q: u64, starts: [u64], columns: [u32], values: [f64], x: [f64], mut out: [f64]) {
+    for i in 0..starts.len() - 1 {
+        let sums = [std.simd.f64x4.splat(0.0); 4]
+        for e in starts[i]..starts[i + 1] {
+            let v = std.simd.f64x4.splat(values[e])
+            let at = 4 * q * columns[e].to_u64()
+            let row = x[at..at + 4 * q]
+            for s in 0..q { sums[s] = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(row, 4 * s), sums[s]) }
+        }
+        let at = 4 * q * i
+        for s in 0..q { std.simd.f64x4.store_slice(sums[s], mut out[at..at + 4 * q], 4 * s) }
+    }
+}
+
+/// `out = J x`, each row multiplied by its number in `by`.
+fn ByRows.times(m: ByRows, x: [f64], by: [f64], mut out: [f64]) {
+    for r in 0..m.runs.len() - 1 {
+        let (first, end) = (m.runs[r], m.runs[r + 1])
+        let (from, to) = (m.starts[first], m.starts[end])
+        let columns = m.columns[from..to]
+        let values = m.values[from..to]
+        let part = by[first..end]
+        // On a grid all rows have one of these lengths. That the compiler knows it made cahn_hilliard a fifth faster in Rust.
+        match m.starts[first + 1] - from {
+            0 => std.slice.fill(mut out[first..end], 0.0)
+            1 => rows_times(1, columns, values, part, x, mut out[first..end])
+            2 => rows_times(2, columns, values, part, x, mut out[first..end])
+            3 => rows_times(3, columns, values, part, x, mut out[first..end])
+            4 => rows_times(4, columns, values, part, x, mut out[first..end])
+            5 => rows_times(5, columns, values, part, x, mut out[first..end])
+            6 => rows_times(6, columns, values, part, x, mut out[first..end])
+            7 => rows_times(7, columns, values, part, x, mut out[first..end])
+            8 => rows_times(8, columns, values, part, x, mut out[first..end])
+            9 => rows_times(9, columns, values, part, x, mut out[first..end])
+            13 => rows_times(13, columns, values, part, x, mut out[first..end])
+            length => long_rows_times(length, columns, values, part, x, mut out[first..end])
+        }
+    }
+}
+
+/// Rows of one length, next to each other. Inlined, so that `length` is a number that the compiler knows.
+@inline(always) @overflow(wrap)
+priv fn rows_times(length: u64, columns: [u32], values: [f64], by: [f64], x: [f64], mut out: [f64]) {
+    for i in 0..out.len() {
+        let c = columns[i * length..i * length + length]
+        let v = values[i * length..i * length + length]
+        let (a, b) = (0.0f64, 0.0f64)
+        let k: u64 = 0
+        while k + 2 <= length {
+            a = std.f64.fma(v[k], x[c[k].to_u64()], a)
+            b = std.f64.fma(v[k + 1], x[c[k + 1].to_u64()], b)
+            k += 2
+        }
+        if k < length { a = std.f64.fma(v[k], x[c[k].to_u64()], a) }
+        out[i] = (a + b) * by[i]
+    }
+}
+
+/// Four sums at a time, as in `column_times`.
+@overflow(wrap)
+priv fn long_rows_times(length: u64, columns: [u32], values: [f64], by: [f64], x: [f64], mut out: [f64]) {
+    for i in 0..out.len() {
+        let u = columns[i * length..i * length + length]
+        let v = values[i * length..i * length + length]
+        let (a, b, c, d) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        let k: u64 = 0
+        while k + 4 <= length {
+            a = std.f64.fma(v[k], x[u[k].to_u64()], a)
+            b = std.f64.fma(v[k + 1], x[u[k + 1].to_u64()], b)
+            c = std.f64.fma(v[k + 2], x[u[k + 2].to_u64()], c)
+            d = std.f64.fma(v[k + 3], x[u[k + 3].to_u64()], d)
+            k += 4
+        }
+        while k < length {
+            a = std.f64.fma(v[k], x[u[k].to_u64()], a)
+            k += 1
+        }
+        out[i] = ((a + b) + (c + d)) * by[i]
+    }
+}
+
+/// `out = J x` for a full `J`, column after column, each row multiplied by its number in `by`. Without indices to read, that is more than twice as fast.
+@overflow(wrap)
+fn full_times(jac: [f64], x: [f64], by: [f64], mut out: [f64]) {
+    let n = x.len()
+    std.slice.fill(mut out, 0.0)
+    // Four columns at a time, so that `out` is read and written less often.
+    let j: u64 = 0
+    while j + 4 <= n {
+        let (a, b) = (jac[j * n..j * n + n], jac[(j + 1) * n..(j + 1) * n + n])
+        let (c, d) = (jac[(j + 2) * n..(j + 2) * n + n], jac[(j + 3) * n..(j + 3) * n + n])
+        let (xa, xb, xc, xd) = (x[j], x[j + 1], x[j + 2], x[j + 3])
+        for i in 0..n { out[i] = std.f64.fma(d[i], xd, std.f64.fma(c[i], xc, std.f64.fma(b[i], xb, std.f64.fma(a[i], xa, out[i])))) }
+        j += 4
+    }
+    while j < n {
+        let a = jac[j * n..j * n + n]
+        for i in 0..n { out[i] = std.f64.fma(a[i], x[j], out[i]) }
+        j += 1
+    }
+    for i in 0..n { out[i] *= by[i] }
+}
+
+/// The model near a state, for products by its `J` without a Jacobian: `J x` is about `(f(y + s x) - f(y)) / s`.
+///
+/// Source: Brown and Hindmarsh, as above. SUNDIALS does the same, also with a change as large as the allowed error: `cvLsDQJtimes` in
+/// src/cvodes/cvodes_ls.c of CVODE 7.9.0, BSD-3-Clause, https://github.com/LLNL/sundials. The idea is theirs, the code is ours.
+@derive(Copy)
+struct Near {
+    /// False: the products are by the Jacobian of `renew`, and the rest is not used.
+    used: bool
+    y: [f64]
+    /// `f(y)`.
+    f: [f64]
+}
+
+/// The memory of GMRES for one model.
+struct Gmres {
+    /// The Jacobian, in one of these.
+    jac: ByRows
+    full: Vec<f64>
+    /// The directions, one state after another. They are perpendicular, and have the lengths that they were made with.
+    v: Vec<f32>
+    /// What is still to be solved, in units of the allowed error.
+    right: Vec<f64>
+    x: Vec<f64>
+    product: Vec<f64>
+    /// The state for a product by differences.
+    moved: Vec<f64>
+    /// One over `per`: the allowed error in each number.
+    allowed: Vec<f64>
+    /// How many products were made, and with how many directions each of them was compared, all together. And how many evaluations that took.
+    products: u64
+    pairs: u64
+    evals: u64
+}
+
+fn Gmres.new() -> Gmres { Gmres { jac: ByRows.none(), full: [], v: [], right: [], x: [], product: [], moved: [], allowed: [], products: 0, pairs: 0, evals: 0 } }
+
+/// Makes room for `n` states.
+fn Gmres.fit(mut g: Gmres, n: u64) {
+    if g.x.len() == n { return }
+    g.v = Vec.filled((DIRECTIONS + 1) * n, 0.0f32)
+    let z = Vec.filled(n, 0.0f64)
+    g.right = z.clone()
+    g.x = z.clone()
+    g.product = z.clone()
+    g.moved = z.clone()
+    g.allowed = move z
+}
+
+/// Takes over a new Jacobian.
+fn Gmres.renew(mut g: Gmres, l: Linear) {
+    if l.model.is_full() { g.full = l.jac.clone() } else {
+        g.full.clear()
+        g.jac.renew(l)
+    }
+}
+
+/// Solves `(I / c - J) x = b` in place, until what is left of the right side of `(I - c J) x = c b` is below `enough`. That is measured as the error
+/// of a step is: the root mean square, with each number multiplied by the one in `per`. False if it takes too many directions.
+/// The products are by the Jacobian of `renew`, or by differences of `f`, as `near` says.
+///
+/// Nearly always one round of directions does it. Where single precision may not be as good as asked, what is left is computed in double
+/// precision, and is the right side of another round.
+fn Gmres.solve(mut g: Gmres, near: Near, f: ([f64], mut [f64]) -> (), c: f64, mut b: [f64], per: [f64], enough: f64) -> bool {
+    let least = enough * b.len().to_f64().sqrt()
+    for i in 0..b.len() {
+        g.right[i] = c * per[i] * b[i]
+        g.allowed[i] = 1.0 / per[i]
+        b[i] = 0.0
+    }
+    let size = norm(g.right)
+    while size > 0.0 && size.is_finite() {
+        let .Some(left) = g.round(near, f, c, per, size, least) else { return false }
+        for i in 0..b.len() { b[i] += g.x[i] * g.allowed[i] }
+        if left <= least { return true }
+        let before = size
+        size = g.what_is_left(near, f, c, per)
+        if size <= least { return true }
+        if size > 0.5 * before { return false }
+    }
+    size == 0.0
+}
+
+/// Puts the best sum of new directions for the right side `right`, which has the length `size`, in `x`. Returns how much may be left of the right
+/// side, with the rounding of single precision. None if it takes too many directions.
+priv fn Gmres.round(mut g: Gmres, near: Near, f: ([f64], mut [f64]) -> (), c: f64, per: [f64], size: f64, enough: f64) -> Option<f64> {
+    for i in 0..g.right.len() { g.v[i] = (g.right[i] / size).to_f32() }
+    let aim = enough.max(DEEPEST * size)
+    let small = Small.new(size)
+    // One over the length of each direction, and the length of its product.
+    let by = [1.0f64; 31]
+    let long = [0.0f64; 31]
+    while small.left() > aim || small.count == 0 {
+        let k = small.count
+        if k == DIRECTIONS { return .None }
+        let along = [0.0f64; 31]
+        g.next_direction(near, f, c, per, by[0..k + 1], mut along)
+        long[k] = norm(along)
+        if !long[k].is_finite() { return .None }
+        small.add(along)
+        // If nothing new is left, the solution is exact.
+        if along[k + 1] == 0.0 { break }
+        by[k + 1] = 1.0 / along[k + 1]
+    }
+    let much = small.solve()
+    std.slice.fill(mut g.x, 0.0)
+    let rounding = 0.0f64
+    for j in 0..small.count {
+        rounding += much[j].abs() * (1.0 + long[j])
+        much[j] *= by[j]
+    }
+    add_directions(mut g.x, g.v, much[0..small.count])
+    .Some(small.left() + std.f32.EPSILON.to_f64() * rounding)
+}
+
+/// Makes one more direction: the product by `c J` of the last one, without what lies along the others. Puts how much lies along each, and
+/// the length of the new one, in `along`, which has zeros. `by` is one over the length of each.
+priv fn Gmres.next_direction(mut g: Gmres, near: Near, f: ([f64], mut [f64]) -> (), c: f64, per: [f64], by: [f64], mut along: [f64]) {
+    let n = per.len()
+    let k = by.len() - 1
+    let last = g.v[k * n..(k + 1) * n]
+    if near.used {
+        g.products += 1
+        move_along(near.y, last, by[k], g.allowed, mut g.moved)
+        g.difference(near, f, per)
+    } else {
+        stretch(last, by[k], g.allowed, mut g.x)
+        g.multiply(near, f, per)
+    }
+    for again in 0u64..2 {
+        g.pairs += k + 1
+        let more = [0.0f64; 31]
+        let back = [0.0f32; 31]
+        // The second time, the product is the new direction, which has been multiplied by `c` already.
+        let scale = if again == 0 { c } else { 1.0 }
+        dots(g.v, g.product, scale, mut more[0..k + 1])
+        for j in 0..=k {
+            more[j] *= by[j]
+            along[j] += more[j]
+            back[j] = (-more[j] * by[j]).to_f32()
+        }
+        along[k + 1] = without(mut g.v, g.product, scale, back[0..k + 1])
+        if along[k + 1] >= AGAIN * norm(along[0..k + 1]) { return }
+        for i in 0..n { g.product[i] = g.v[(k + 1) * n + i].to_f64() }
+    }
+}
+
+/// `product = J x`, each number multiplied by its own in `per`.
+@inline @overflow(wrap)
+priv fn Gmres.multiply(mut g: Gmres, near: Near, f: ([f64], mut [f64]) -> (), per: [f64]) {
+    g.products += 1
+    if !near.used {
+        if g.full.len() > 0 { full_times(g.full, g.x, per, mut g.product) } else { g.jac.times(g.x, per, mut g.product) }
+        return
+    }
+    move_by(near.y, g.x, mut g.moved)
+    g.difference(near, f, per)
+}
+
+/// The same by a difference of two `f`, for a direction that `move_along` or `move_by` has added to the state.
+@inline
+priv fn Gmres.difference(mut g: Gmres, near: Near, f: ([f64], mut [f64]) -> (), per: [f64]) {
+    f(g.moved, mut g.product)
+    g.evals += 1
+    slope_of(near.f, per, mut g.product)
+}
+
+/// `out = y + s x`, where `x` has length 1 in units of the allowed error. That goes so far along it that the root mean square of the change is the
+/// allowed error: `f` is nearly straight there, and rounding does not show yet.
+@overflow(wrap)
+priv fn move_by(y: [f64], x: [f64], mut out: [f64]) {
+    let n = out.len()
+    let (y, x, s) = (y[0..n], x[0..n], n.to_f64().sqrt())
+    for i in 0..n { out[i] = std.f64.fma(s, x[i], y[i]) }
+}
+
+/// The same for the direction `v`, where `x` is `by` times `v`, each number times the allowed error. In one pass.
+@overflow(wrap)
+priv fn move_along(y: [f64], v: [f32], by: f64, allowed: [f64], mut out: [f64]) {
+    let n = out.len()
+    let (y, v, allowed, s) = (y[0..n], v[0..n], allowed[0..n], n.to_f64().sqrt())
+    for i in 0..n { out[i] = std.f64.fma(s, v[i].to_f64() * by * allowed[i], y[i]) }
+}
+
+/// That `x` itself.
+@overflow(wrap)
+priv fn stretch(v: [f32], by: f64, allowed: [f64], mut out: [f64]) {
+    let n = out.len()
+    let (v, allowed) = (v[0..n], allowed[0..n])
+    for i in 0..n { out[i] = v[i].to_f64() * by * allowed[i] }
+}
+
+/// `product` is `f` at the moved state, and becomes the product by `J`, each number multiplied by its own in `per`. `f0` is `f` where it was.
+@overflow(wrap)
+priv fn slope_of(f0: [f64], per: [f64], mut product: [f64]) {
+    let n = product.len()
+    let (f0, per, s) = (f0[0..n], per[0..n], n.to_f64().sqrt())
+    for i in 0..n { product[i] = (product[i] - f0[i]) * per[i] / s }
+}
+
+/// Takes `(I - c J) x` from the right side, in double precision. Returns the length of what is left.
+priv fn Gmres.what_is_left(mut g: Gmres, near: Near, f: ([f64], mut [f64]) -> (), c: f64, per: [f64]) -> f64 {
+    // As long as a direction, which is what a product by differences expects.
+    let long = norm(g.x)
+    for i in 0..per.len() {
+        g.right[i] -= g.x[i]
+        g.x[i] *= g.allowed[i] / long
+    }
+    g.multiply(near, f, per)
+    for i in 0..per.len() { g.right[i] += c * long * g.product[i] }
+    norm(g.right)
+}
+
+/// The small least-squares problem of GMRES: which sum of the directions leaves the least. Rotations turn its matrix into a triangle, one
+/// column for each direction, and tell on the way how much is left.
+priv struct Small {
+    count: u64
+    /// Column `k` of the triangle begins at `31 k`.
+    r: [f64; 930]
+    cos: [f64; 30]
+    sin: [f64; 30]
+    side: [f64; 31]
+}
+
+priv fn Small.new(size: f64) -> Small {
+    let s = Small { count: 0, r: [0.0f64; 930], cos: [1.0f64; 30], sin: [0.0f64; 30], side: [0.0f64; 31] }
+    s.side[0] = size
+    s
+}
+
+/// Adds a direction whose product by `c J` lies `along` the directions.
+priv fn Small.add(mut s: Small, along: [f64]) {
+    let k = s.count
+    // The column of I - c J.
+    let r = [0.0f64; 31]
+    for i in 0..=k + 1 { r[i] = -along[i] }
+    r[k] += 1.0
+    for i in 0..k {
+        let (a, b) = (r[i], r[i + 1])
+        r[i] = s.cos[i] * a + s.sin[i] * b
+        r[i + 1] = s.cos[i] * b - s.sin[i] * a
+    }
+    // One more rotation makes the number below the diagonal zero.
+    let long = std.f64.hypot(r[k], r[k + 1])
+    s.cos[k] = r[k] / long
+    s.sin[k] = r[k + 1] / long
+    r[k] = long
+    for i in 0..=k { s.r[31 * k + i] = r[i] }
+    let side = s.side[k]
+    s.side[k] = s.cos[k] * side
+    s.side[k + 1] = -s.sin[k] * side
+    s.count += 1
+}
+
+/// What is left of the right side.
+priv fn Small.left(s: Small) -> f64 { s.side[s.count].abs() }
+
+/// How much of each direction the solution has.
+priv fn Small.solve(s: Small) -> [f64; 31] {
+    let x = s.side
+    for back in 0..s.count {
+        let k = s.count - 1 - back
+        x[k] /= s.r[31 * k + k]
+        for i in 0..k { x[i] -= s.r[31 * k + i] * x[k] }
+    }
+    x
+}
+
+/// Root of the sum of squares, sixteen numbers at a time.
+@overflow(wrap)
+fn norm(x: [f64]) -> f64 {
+    let z = std.simd.f64x4.splat(0.0)
+    let (a, b, c, d) = (z, z, z, z)
+    let i: u64 = 0
+    while i + 16 <= x.len() {
+        let (p, q, r, s) = (std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(x, i + 4), std.simd.f64x4.load_slice(x, i + 8), std.simd.f64x4.load_slice(x, i + 12))
+        a = std.simd.f64x4.fma(p, p, a)
+        b = std.simd.f64x4.fma(q, q, b)
+        c = std.simd.f64x4.fma(r, r, c)
+        d = std.simd.f64x4.fma(s, s, d)
+        i += 16
+    }
+    let sum = std.simd.f64x4.reduce_add((a + b) + (c + d))
+    while i < x.len() {
+        sum += x[i] * x[i]
+        i += 1
+    }
+    sum.sqrt()
+}
+
+/// So many numbers at once in the loops below, which keeps the processor busy.
+priv const WIDE: u64 = 32
+
+/// 32 numbers of the product, times `c`, in single precision.
+@inline(always) @overflow(wrap)
+priv fn thin(x: [f64], at: u64, c: f64) -> [f32; 32] {
+    let part = x[at..at + 32]
+    let out = [0.0f32; 32]
+    for l in 0..32 { out[l] = (c * part[l]).to_f32() }
+    out
+}
+
+/// Puts the products of `c x` and each direction in `v` in `out`, in one pass.
+@overflow(wrap)
+fn dots(v: [f32], x: [f64], c: f64, mut out: [f64]) {
+    let n = x.len()
+    // Four sums of eight numbers for each direction.
+    let sums = [std.simd.f32x8.splat(0.0); 124]
+    let whole = n - n % WIDE
+    let i: u64 = 0
+    while i < whole {
+        let a = thin(x, i, c)
+        let a0 = std.simd.f32x8.load_slice(a, 0)
+        let a1 = std.simd.f32x8.load_slice(a, 8)
+        let a2 = std.simd.f32x8.load_slice(a, 16)
+        let a3 = std.simd.f32x8.load_slice(a, 24)
+        for j in 0..out.len() {
+            let w = v[j * n + i..j * n + i + 32]
+            sums[4 * j] = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, 0), a0, sums[4 * j])
+            sums[4 * j + 1] = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, 8), a1, sums[4 * j + 1])
+            sums[4 * j + 2] = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, 16), a2, sums[4 * j + 2])
+            sums[4 * j + 3] = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, 24), a3, sums[4 * j + 3])
+        }
+        i += WIDE
+    }
+    for j in 0..out.len() {
+        let sum = wide_sum(sums[4 * j]) + wide_sum(sums[4 * j + 1]) + wide_sum(sums[4 * j + 2]) + wide_sum(sums[4 * j + 3])
+        for q in whole..n { sum += v[j * n + q].to_f64() * c * x[q] }
+        out[j] = sum
+    }
+}
+
+/// The sum of eight numbers, in double precision.
+@inline
+priv fn wide_sum(x: simd<f32, 8>) -> f64 {
+    let sum = 0.0f64
+    for v in std.simd.f32x8.to_array(x) { sum += v.to_f64() }
+    sum
+}
+
+/// Puts `c x + sum_j by_j v_j` behind the directions in `v`. Returns its length.
+@overflow(wrap)
+fn without(mut v: [f32], x: [f64], c: f64, by: [f32]) -> f64 {
+    let n = x.len()
+    let to = by.len() * n
+    let z = std.simd.f32x8.splat(0.0)
+    let (s0, s1, s2, s3) = (z, z, z, z)
+    let whole = n - n % WIDE
+    let i: u64 = 0
+    while i < whole {
+        let a = thin(x, i, c)
+        let a0 = std.simd.f32x8.load_slice(a, 0)
+        let a1 = std.simd.f32x8.load_slice(a, 8)
+        let a2 = std.simd.f32x8.load_slice(a, 16)
+        let a3 = std.simd.f32x8.load_slice(a, 24)
+        for j in 0..by.len() {
+            let w = v[j * n + i..j * n + i + 32]
+            let b = std.simd.f32x8.splat(by[j])
+            a0 = std.simd.f32x8.fma(b, std.simd.f32x8.load_slice(w, 0), a0)
+            a1 = std.simd.f32x8.fma(b, std.simd.f32x8.load_slice(w, 8), a1)
+            a2 = std.simd.f32x8.fma(b, std.simd.f32x8.load_slice(w, 16), a2)
+            a3 = std.simd.f32x8.fma(b, std.simd.f32x8.load_slice(w, 24), a3)
+        }
+        s0 = std.simd.f32x8.fma(a0, a0, s0)
+        s1 = std.simd.f32x8.fma(a1, a1, s1)
+        s2 = std.simd.f32x8.fma(a2, a2, s2)
+        s3 = std.simd.f32x8.fma(a3, a3, s3)
+        std.simd.f32x8.store_slice(a0, mut v, to + i)
+        std.simd.f32x8.store_slice(a1, mut v, to + i + 8)
+        std.simd.f32x8.store_slice(a2, mut v, to + i + 16)
+        std.simd.f32x8.store_slice(a3, mut v, to + i + 24)
+        i += WIDE
+    }
+    let sum = wide_sum(s0) + wide_sum(s1) + wide_sum(s2) + wide_sum(s3)
+    while i < n {
+        let a = (c * x[i]).to_f32()
+        for j in 0..by.len() { a = std.f32.fma(by[j], v[j * n + i], a) }
+        v[to + i] = a
+        sum += a.to_f64() * a.to_f64()
+        i += 1
+    }
+    sum.sqrt()
+}
+
+/// `x += sum_j by_j v_j`, 512 numbers at a time.
+@overflow(wrap)
+fn add_directions(mut x: [f64], v: [f32], by: [f64]) {
+    let n = x.len()
+    let from: u64 = 0
+    while from < n {
+        let to = std.num.min(from + 512, n)
+        for j in 0..by.len() {
+            let w = v[j * n + from..j * n + to]
+            let b = by[j]
+            for i in from..to { x[i] = std.f64.fma(b, w[i - from].to_f64(), x[i]) }
+        }
+        from = to
+    }
+}

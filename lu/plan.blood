@@ -1,0 +1,396 @@
+/// The part of a sparse LU that depends only on where the entries are, not on their values.
+///
+/// Multifrontal method: I. S. Duff and J. K. Reid, ACM Transactions on Mathematical Software 9 (1983), 302.
+/// Columns with the same rows below them form a block. Each block is eliminated in a small dense
+/// matrix, its front, and what is left of the front is added to the front of its parent.
+namespace lu
+
+/// A matrix up to this size is one full block: looking for zeros takes longer than computing with them.
+const TINY: u64 = 6
+
+/// Stands for "no parent".
+pub const NONE: u64 = 0xffffffffffffffff
+
+pub struct Plan {
+    n: u64
+    entries: u64
+    /// `perm[k]` is the row and column of the matrix that is eliminated `k`-th.
+    perm: Vec<u64>
+    blocks: u64
+    /// Block `b` has the columns `first[b]..first[b + 1]`.
+    first: Vec<u64>
+    /// The rows below block `b`, rising: `rows[rows_at[b]..rows_at[b + 1]]`.
+    rows_at: Vec<u64>
+    rows: Vec<u64>
+    /// For each of `rows`, its place in the parent's front.
+    into: Vec<u64>
+    kids_at: Vec<u64>
+    kids: Vec<u64>
+    /// Where the block's numbers start: `w` rows of `w + r` in `u`, `r` rows of `w` in `l`, and
+    /// what it leaves for its parent, `r` rows of `r`, in the scratch memory `s`.
+    u_at: Vec<u64>
+    l_at: Vec<u64>
+    s_at: Vec<u64>
+    s_len: u64
+    /// Entry `from[e]` of the matrix goes to `u[to[e]]`, or to `l[to[e] - u.len()]`.
+    entry_at: Vec<u64>
+    from: Vec<u64>
+    to: Vec<u64>
+    widest: u64
+    tallest: u64
+    /// Every entry is there, each column from top to bottom, and the columns are eliminated in their own order: the matrix, column after column, is the only block.
+    full: bool
+}
+
+pub fn Plan.size(p: Plan) -> u64 { p.n }
+pub fn Plan.entries(p: Plan) -> u64 { p.entries }
+/// Numbers stored for L and U, counting the zeros inside the blocks.
+pub fn Plan.stored(p: Plan) -> u64 { p.u_at[p.blocks] + p.l_at[p.blocks] }
+pub fn Plan.blocks(p: Plan) -> u64 { p.blocks }
+/// Columns of the widest block.
+pub fn Plan.widest(p: Plan) -> u64 { p.widest }
+/// Multiplications, additions and divisions of one factorisation.
+pub fn Plan.flops(p: Plan) -> f64 {
+    let sum: f64 = 0.0
+    for b in 0..p.blocks {
+        let w = p.first[b + 1] - p.first[b]
+        let r = p.rows_at[b + 1] - p.rows_at[b]
+        for k in 0..w {
+            let left = (w - 1 - k + r).to_f64()
+            sum += left + 2.0 * left * left
+        }
+    }
+    sum
+}
+
+/// Entries of A + A' above the diagonal, by column, after renumbering: `list[at[i]..at[i + 1]]` are all below `i`.
+struct Upper { at: Vec<u64>, list: Vec<u64> }
+fn upper(n: u64, starts: [u64], rows: [u64], place: [u64]) -> Upper {
+    // Count the entries of each column.
+    let at = Vec.filled(n + 1, 0u64)
+    for j in 0..n {
+        for k in starts[j]..starts[j + 1] {
+            let (a, b) = (place[rows[k]], place[j])
+            if a != b { at[std.num.max(a, b) + 1] += 1 }
+        }
+    }
+    // Where each column starts.
+    for i in 0..n { at[i + 1] += at[i] }
+    let next = at.clone()
+    // Put the entries there.
+    let list = Vec.filled(at[n], 0u64)
+    for j in 0..n {
+        for k in starts[j]..starts[j + 1] {
+            let (a, b) = (place[rows[k]], place[j])
+            if a == b { continue }
+            let i = std.num.max(a, b)
+            list[next[i]] = std.num.min(a, b)
+            next[i] += 1
+        }
+    }
+    Upper { at, list }
+}
+
+fn inverse(p: [u64]) -> Vec<u64> {
+    let q = Vec.filled(p.len(), 0u64)
+    for k in 0..p.len() { q[p[k]] = k }
+    q
+}
+
+/// The elimination tree: J. W. H. Liu, SIAM Journal on Matrix Analysis and Applications 11 (1990), 134.
+fn tree(n: u64, a: Upper) -> Vec<u64> {
+    let parent = Vec.filled(n, NONE)
+    let above = Vec.filled(n, NONE)
+    for i in 0..n {
+        // From each entry, climb to the top of its tree, and hang that below `i`.
+        for k in a.at[i]..a.at[i + 1] {
+            let x = a.list[k]
+            while above[x] != NONE && above[x] != i {
+                let up = above[x]
+                above[x] = i
+                x = up
+            }
+            if above[x] == NONE {
+                above[x] = i
+                parent[x] = i
+            }
+        }
+    }
+    parent
+}
+
+/// How many rows each column of L has below the diagonal.
+fn counts(n: u64, a: Upper, parent: [u64]) -> Vec<u64> {
+    let count = Vec.filled(n, 0u64)
+    let seen = Vec.filled(n, NONE)
+    for i in 0..n {
+        seen[i] = i
+        // Climb the tree from each entry. Every new column on the way has row `i` too.
+        for k in a.at[i]..a.at[i + 1] {
+            let x = a.list[k]
+            while seen[x] != i {
+                seen[x] = i
+                count[x] += 1
+                x = parent[x]
+            }
+        }
+    }
+    count
+}
+
+/// The columns ordered so that each comes right after its subtree, the child with the most rows last.
+fn postorder(n: u64, parent: [u64], count: [u64]) -> Vec<u64> {
+    // The columns with the same count are a list, the last one first.
+    let with_count = Vec.filled(n, NONE)
+    let same_count = Vec.filled(n, NONE)
+    for i in 0..n {
+        same_count[i] = with_count[count[i]]
+        with_count[count[i]] = i
+    }
+    // Put each column at the front of its parent's list, the largest first: then each list ends with its largest.
+    // Column n stands for the root of all trees.
+    let head = Vec.filled(n + 1, NONE)
+    let next = Vec.filled(n, NONE)
+    for down in 0..n {
+        let i = with_count[n - 1 - down]
+        while i != NONE {
+            let p = if parent[i] == NONE { n } else { parent[i] }
+            next[i] = head[p]
+            head[p] = i
+            i = same_count[i]
+        }
+    }
+    // Walk through the tree, children before parents.
+    let out = Vec.with_capacity<u64>(n)
+    let stack: Vec<u64> = [n]
+    while stack.len() > 0 {
+        let x = stack[stack.len() - 1]
+        let child = head[x]
+        if child != NONE {
+            head[x] = next[child]
+            stack.push(child)
+        } else {
+            if x != n { out.push(x) }
+            stack.truncate(stack.len() - 1)
+        }
+    }
+    out
+}
+
+/// Whether to join two blocks although that stores `zeros` more zeros among `all` numbers.
+priv fn worth_joining(cols: u64, zeros: u64, all: u64) -> bool {
+    let share = zeros.to_f64() / all.to_f64()
+    if cols <= 4 { share < 0.3 } else if cols <= 16 { share < 0.25 } else if cols <= 48 { share < 0.1 } else { share < 0.05 }
+}
+
+/// Where each block leaves its `sizes[b]` numbers for its parent, and the length of that memory.
+/// Each takes the lowest gap that is large enough. Once a block is done, the parts of its children are free again.
+fn scratch(sizes: [u64], kids_at: [u64], kids: [u64]) -> (Vec<u64>, u64) {
+    // The gaps, by place: (begin, end). The last one has no end.
+    let gaps: Vec<(u64, u64)> = [(0, NONE)]
+    let at = Vec.filled(sizes.len(), 0u64)
+    let len: u64 = 0
+    for b in 0..sizes.len() {
+        let size = sizes[b]
+        if size > 0 {
+            let g: u64 = 0
+            while gaps[g].1 - gaps[g].0 < size { g += 1 }
+            let (begin, end) = gaps[g]
+            at[b] = begin
+            len = std.num.max(len, begin + size)
+            if begin + size == end { let _ = gaps.remove(g) catch { std.NotFound => gaps[0] } } else { gaps[g] = (begin + size, end) }
+        }
+        for k in kids_at[b]..kids_at[b + 1] { release(mut gaps, at[kids[k]], at[kids[k]] + sizes[kids[k]]) }
+    }
+    (at, len)
+}
+
+/// Adds a gap, and joins it with those that touch it.
+priv fn release(mut gaps: Vec<(u64, u64)>, begin: u64, end: u64) {
+    // The first gap that does not lie before it. There is always one: the last.
+    let (g, high) = (0u64, gaps.len())
+    while g < high {
+        let middle = (g + high) / 2
+        if gaps[middle].0 < begin { g = middle + 1 } else { high = middle }
+    }
+    let (before, behind) = (g > 0 && gaps[g - 1].1 == begin, gaps[g].0 == end)
+    if before && behind {
+        gaps[g - 1] = (gaps[g - 1].0, gaps[g].1)
+        let _ = gaps.remove(g) catch { std.NotFound => gaps[0] }
+    } else if before {
+        gaps[g - 1] = (gaps[g - 1].0, end)
+    } else if behind {
+        gaps[g] = (begin, gaps[g].1)
+    } else {
+        gaps.insert(g, (begin, end)) catch { std.NotFound => gaps.push((begin, end)) }
+    }
+}
+
+/// Plans the factorisation of an `n` by `n` matrix whose column `j` has the rows
+/// `rows[starts[j]..starts[j + 1]]`. `order[k]` is the column to eliminate `k`-th.
+pub fn plan(n: u64, starts: [u64], rows: [u64], order: [u64]) -> Plan requires starts.len() == n + 1 && order.len() == n && rows.len() == starts[n] {
+    let perm = order.to_vec()
+    let parent = Vec.new<u64>()
+    let count = Vec.new<u64>()
+    // Once to find the tree, and once more after renumbering the columns by it.
+    for again in 0u64..2 {
+        let a = upper(n, starts, rows, inverse(perm))
+        parent = tree(n, a)
+        count = counts(n, a, parent)
+        if again == 0 {
+            let post = postorder(n, parent, count)
+            let old = perm.clone()
+            for k in 0..n { perm[k] = old[post[k]] }
+        }
+    }
+    let place = inverse(perm)
+
+    // Blocks, as a stack of (first column, last column, zeros stored).
+    let begins = Vec.new<u64>()
+    let ends = Vec.new<u64>()
+    let zeros = Vec.new<u64>()
+    // A tiny matrix is one block, without a search.
+    let tiny = n > 0 && n <= TINY
+    if tiny {
+        begins.push(0)
+        ends.push(n - 1)
+        zeros.push(0)
+    }
+    for j in if tiny { n } else { 0 }..n {
+        let top = begins.len()
+        // Add the column to the last block if it has the same rows, or start a new block.
+        if top > 0 && ends[top - 1] + 1 == j && parent[j - 1] == j && count[j - 1] == count[j] + 1 && zeros[top - 1] == 0 {
+            ends[top - 1] = j
+        } else {
+            begins.push(j)
+            ends.push(j)
+            zeros.push(0)
+        }
+        // The block is complete when the next column does not continue it.
+        if j + 1 < n && parent[j] == j + 1 && count[j] == count[j + 1] + 1 { continue }
+        // Join the block with its child where that pays.
+        while begins.len() > 1 {
+            let t = begins.len() - 1
+            let c = t - 1
+            if parent[ends[c]] == NONE || parent[ends[c]] > ends[t] { break }
+            let (wc, wt) = (ends[c] + 1 - begins[c], ends[t] + 1 - begins[t])
+            let (rc, rt) = (count[ends[c]], count[ends[t]])
+            let extra = zeros[c] + zeros[t] + wc * (wt + rt - rc)
+            let w = wc + wt
+            if !worth_joining(w, extra, w * (w + 1) / 2 + w * rt) { break }
+            ends[c] = ends[t]
+            zeros[c] = extra
+            begins.truncate(t)
+            ends.truncate(t)
+            zeros.truncate(t)
+        }
+    }
+    // Where each block starts, and which block each column is in.
+    let blocks = begins.len()
+    let first = begins.clone()
+    first.push(n)
+    let of = Vec.filled(n, 0u64)
+    for b in 0..blocks { for j in first[b]..first[b + 1] { of[j] = b } }
+
+    // The entries by the block that takes them: the one that eliminates the smaller of row and column.
+    let entry_at = Vec.filled(blocks + 1, 0u64)
+    for j in 0..n { for k in starts[j]..starts[j + 1] { entry_at[of[std.num.min(place[rows[k]], place[j])] + 1] += 1 } }
+    for b in 0..blocks { entry_at[b + 1] += entry_at[b] }
+    let from = Vec.filled(rows.len(), 0u64)
+    let column = Vec.filled(rows.len(), 0u64)
+    let next = entry_at.clone()
+    for j in 0..n {
+        for k in starts[j]..starts[j + 1] {
+            let b = of[std.num.min(place[rows[k]], place[j])]
+            from[next[b]] = k
+            column[next[b]] = place[j]
+            next[b] += 1
+        }
+    }
+
+    // Rows below each block: from its entries and from its children.
+    let rows_at: Vec<u64> = [0]
+    let below = Vec.new<u64>()
+    let kid_head = Vec.filled(blocks, NONE)
+    let kid_next = Vec.filled(blocks, NONE)
+    let seen = Vec.filled(n, NONE)
+    let u_at: Vec<u64> = [0]
+    let l_at: Vec<u64> = [0]
+    let widest: u64 = 0
+    let tallest: u64 = 0
+    for b in 0..blocks {
+        let end = first[b + 1]
+        // The rows of its entries.
+        let mine = Vec.new<u64>()
+        for e in entry_at[b]..entry_at[b + 1] {
+            for x in [place[rows[from[e]]], column[e]] {
+                if x >= end && seen[x] != b {
+                    seen[x] = b
+                    mine.push(x)
+                }
+            }
+        }
+        // The rows that its children pass on.
+        let c = kid_head[b]
+        while c != NONE {
+            for k in rows_at[c]..rows_at[c + 1] {
+                let x = below[k]
+                if x >= end && seen[x] != b {
+                    seen[x] = b
+                    mine.push(x)
+                }
+            }
+            c = kid_next[c]
+        }
+        // Sort them. The first one tells which block is the parent.
+        mine.sort()
+        for x in mine { below.push(x) }
+        rows_at.push(below.len())
+        if mine.len() > 0 {
+            let p = of[mine[0]]
+            kid_next[b] = kid_head[p]
+            kid_head[p] = b
+        }
+        // Room for its part of U and L.
+        let (w, r) = (end - first[b], mine.len())
+        u_at.push(u_at[b] + w * (w + r))
+        l_at.push(l_at[b] + r * w)
+        widest = std.num.max(widest, w)
+        tallest = std.num.max(tallest, w + r)
+    }
+
+    // Places in the parent's front, children, and the places of the entries.
+    let into = Vec.filled(below.len(), 0u64)
+    let kids_at: Vec<u64> = [0]
+    let kids = Vec.new<u64>()
+    let to = Vec.filled(rows.len(), 0u64)
+    let where = Vec.filled(n, 0u64)
+    let u_len = u_at[blocks]
+    for b in 0..blocks {
+        let (w, r) = (first[b + 1] - first[b], rows_at[b + 1] - rows_at[b])
+        // The place of each row in this front.
+        for j in 0..w { where[first[b] + j] = j }
+        for i in 0..r { where[below[rows_at[b] + i]] = w + i }
+        // Where the rows of its children go.
+        let c = kid_head[b]
+        while c != NONE {
+            for k in rows_at[c]..rows_at[c + 1] { into[k] = where[below[k]] }
+            kids.push(c)
+            c = kid_next[c]
+        }
+        kids_at.push(kids.len())
+        // Where its entries go, in U or L.
+        for e in entry_at[b]..entry_at[b + 1] {
+            let (i, j) = (where[place[rows[from[e]]]], where[column[e]])
+            to[e] = if i < w { u_at[b] + i * (w + r) + j } else { u_len + l_at[b] + (i - w) * w + j }
+        }
+    }
+
+    let sizes = Vec.filled(blocks, 0u64)
+    for b in 0..blocks { sizes[b] = (rows_at[b + 1] - rows_at[b]) * (rows_at[b + 1] - rows_at[b]) }
+    let (s_at, s_len) = scratch(sizes, kids_at, kids)
+    let full = rows.len() == n * n && blocks == 1
+    for e in 0..rows.len() { if rows[e] != e % n { full = false } }
+    for k in 0..n { if perm[k] != k { full = false } }
+    Plan { n, entries: rows.len(), perm, blocks, first, rows_at, rows: below, into, kids_at, kids, u_at, l_at, s_at, s_len, entry_at, from, to, widest, tallest, full }
+}

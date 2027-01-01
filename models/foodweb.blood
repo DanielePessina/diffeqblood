@@ -1,0 +1,128 @@
+/// Prey and predators that spread over the unit square: the food web problem of SUNDIALS (idaFoodWeb).
+/// P. N. Brown, A. C. Hindmarsh and L. R. Petzold, SIAM Journal on Scientific Computing 19 (1998), 1495.
+namespace models
+
+/// How fast prey and predators spread.
+const SPREAD: [f64; 2] = [1.0, 0.05]
+
+/// Two states for each point of a grid of `side` by `side`: prey, which have a derivative, and predators, which are
+/// so fast that they are always in balance. That balance is half of the equations, so this is a DAE.
+pub struct FoodWeb {
+    side: u64
+    /// How well prey grow, and how fast predators starve, at each point.
+    food: Vec<f64>
+}
+
+pub fn FoodWeb.new(side: u64) -> FoodWeb {
+    let food = Vec.with_capacity<f64>(side * side)
+    let waves = 4.0 * std.f64.PI / (side - 1).to_f64()
+    // The food grows towards one corner, with waves on top.
+    for i in 0..side {
+        for j in 0..side {
+            let xy = (i * j).to_f64() / ((side - 1) * (side - 1)).to_f64()
+            food.push(1.0 + 50.0 * xy + 1000.0 * (waves * i.to_f64()).sin() * (waves * j.to_f64()).sin())
+        }
+    }
+    FoodWeb { side, food }
+}
+
+/// The predators do not fit the prey yet: the solver has to find how many there are.
+pub fn FoodWeb.start(p: FoodWeb) -> Vec<f64> {
+    let y = Vec.with_capacity<f64>(p.size())
+    for i in 0..p.side {
+        for j in 0..p.side {
+            let (a, b) = (i.to_f64() / (p.side - 1).to_f64(), j.to_f64() / (p.side - 1).to_f64())
+            let hill = 16.0 * a * (1.0 - a) * b * (1.0 - b)
+            y.push(10.0 + hill * hill)
+            y.push(1e5)
+        }
+    }
+    y
+}
+
+/// The points before and after `i` on a line. Nothing leaves the square, so behind a wall is a mirror.
+@inline(always)
+priv fn beside(i: u64, side: u64) -> (u64, u64) {
+    (if i == 0 { 1 } else { i - 1 }, if i + 1 == side { i - 1 } else { i + 1 })
+}
+
+impl bde.Problem for FoodWeb {
+    fn size(p: FoodWeb) -> u64 { 2 * p.side * p.side }
+    fn autonomous(p: FoodWeb) -> bool { true }
+    fn rhs(mut p: FoodWeb, t: f64, y: [f64], mut out: [f64]) {
+        let m = p.side
+        let per_area = ((m - 1) * (m - 1)).to_f64()
+        for i in 0..m {
+            let (up, down) = beside(i, m)
+            for j in 0..m {
+                let (left, right) = beside(j, m)
+                let k = 2 * (i * m + j)
+                // Growth and hunting at this point.
+                let (prey, predators) = (y[k], y[k + 1])
+                let food = p.food[k / 2]
+                out[k] = prey * (food - prey - 0.5e-6 * predators)
+                out[k + 1] = predators * (1e4 * prey - food - predators)
+                // Plus diffusion from the four points around it.
+                for s in 0u64..2 {
+                    let around = y[2 * (up * m + j) + s] + y[2 * (down * m + j) + s] + y[2 * (i * m + left) + s] + y[2 * (i * m + right) + s]
+                    out[k + s] += SPREAD[s] * per_area * (around - 4.0 * y[k + s])
+                }
+            }
+        }
+    }
+    /// By columns: the state itself, the other state of the point, and that state at the points around it.
+    fn pattern(p: FoodWeb) -> bde.Pattern {
+        let m = p.side
+        let starts: Vec<u64> = [0]
+        let rows = Vec.with_capacity<u64>(6 * p.size())
+        for i in 0..m {
+            for j in 0..m {
+                let k = 2 * (i * m + j)
+                for s in 0u64..2 {
+                    rows.push(k + s)
+                    rows.push(k + 1 - s)
+                    if i > 0 { rows.push(k - 2 * m + s) }
+                    if i + 1 < m { rows.push(k + 2 * m + s) }
+                    if j > 0 { rows.push(k - 2 + s) }
+                    if j + 1 < m { rows.push(k + 2 + s) }
+                    starts.push(rows.len())
+                }
+            }
+        }
+        bde.Pattern { starts, rows }
+    }
+    fn jacobian(mut p: FoodWeb, t: f64, y: [f64], mut out: [f64]) -> bool {
+        let m = p.side
+        let per_area = ((m - 1) * (m - 1)).to_f64()
+        let e: u64 = 0
+        for i in 0..m {
+            for j in 0..m {
+                let k = 2 * (i * m + j)
+                let (prey, predators) = (y[k], y[k + 1])
+                let food = p.food[k / 2]
+                // The derivatives of growth and hunting, by the state itself and in the other equation.
+                let own = [food - 2.0 * prey - 0.5e-6 * predators, 1e4 * prey - food - 2.0 * predators]
+                let other = [1e4 * predators, -0.5e-6 * prey]
+                for s in 0u64..2 {
+                    let flow = SPREAD[s] * per_area
+                    out[e] = own[s] - 4.0 * flow
+                    out[e + 1] = other[s]
+                    e += 2
+                    // A point at a wall sees this one twice, the second time in the mirror.
+                    for (there, twice) in [(i > 0, i == 1), (i + 1 < m, i + 2 == m), (j > 0, j == 1), (j + 1 < m, j + 2 == m)] {
+                        if !there { continue }
+                        out[e] = if twice { 2.0 * flow } else { flow }
+                        e += 1
+                    }
+                }
+            }
+        }
+        true
+    }
+    /// Only the prey have a derivative.
+    fn mass(p: FoodWeb, mut out: [f64]) -> bool {
+        let g = p.pattern()
+        for j in 0..p.size() { if j % 2 == 0 { out[g.starts[j]] = 1.0 } }
+        true
+    }
+}

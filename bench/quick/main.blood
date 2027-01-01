@@ -1,0 +1,119 @@
+/// One case of the quick benchmark, in a process of its own so that its instructions can be counted. Used by run.py.
+/// Arguments: problem, method, rtol, how often to solve, and the file with the accurate solution.
+/// The method `reference` writes that file. `lanes` is Rodas5P for four systems at once, for batches only.
+namespace quick_bench
+
+priv struct Setup { method: str, rtol: f64, repeats: u64, file: str }
+
+/// The states at the end, of all systems one after another, and the work it took.
+priv struct Outcome { y: Vec<f64>, steps: u64, rejected: u64, factorisations: u64, evals: u64, events: u64, bad: u64 }
+
+fn Outcome.new() -> Outcome { Outcome { y: [], steps: 0, rejected: 0, factorisations: 0, evals: 0, events: 0, bad: 0 } }
+
+fn Outcome.add(mut a: Outcome, r: bde.Report, y: [f64]) {
+    for v in y { a.y.push(v) }
+    a.steps += r.accepted
+    a.rejected += r.rejected
+    a.factorisations += r.factorisations
+    a.evals += r.evals
+    a.events += r.events
+    if r.status != .Success { a.bad += 1 }
+}
+
+/// Height and speed of a ball that loses a fifth of its speed at each bounce.
+@derive(Copy)
+struct Ball {}
+impl bde.Problem for Ball {
+    fn size(p: Ball) -> u64 { 2 }
+    fn autonomous(p: Ball) -> bool { true }
+    fn rhs(mut p: Ball, t: f64, y: [f64], mut out: [f64]) {
+        out[0] = y[1]
+        out[1] = -9.81
+    }
+    fn events(p: Ball) -> u64 { 1 }
+    fn event(mut p: Ball, t: f64, y: [f64], mut out: [f64]) { out[0] = y[0] }
+    fn crossing(p: Ball, i: u64) -> bde.Crossing { .Down }
+    fn on_event(mut p: Ball, i: u64, t: f64, mut y: [f64]) -> bool {
+        y[0] = 0.0
+        y[1] = -0.8 * y[1]
+        true
+    }
+}
+
+priv fn Setup.chosen(a: Setup) -> bde.Method { if a.method == "lanes" { .Rodas5P } else { bde.Method.named(a.method) ?? .Radau5 } }
+
+/// `floor` is the size at which a state starts to matter.
+priv fn one<P: bde.Problem>(mut p: P, start: [f64], t1: f64, floor: f64, a: Setup) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let w = bde.Stiff.new(p)
+    let o = bde.Options { rtol: a.rtol, atol: floor * a.rtol }
+    let best = std.f64.INFINITY
+    let last = Outcome.new()
+    for _ in 0..a.repeats {
+        let y = start.to_vec()
+        let none = bde.Saves.none()
+        let t = std.perf.now_ns()
+        let r = bde.integrate(a.chosen(), mut p, mut y, 0.0, t1, o, mut w, mut none)
+        best = best.min((std.perf.now_ns() - t).to_f64() / 1e9)
+        last = Outcome.new()
+        last.add(r, y)
+    }
+    finish(last, best, floor, a)?
+}
+
+/// The same for a batch of `count` systems.
+priv fn many<P: bde.Problem + std.Storable>(count: u64, system: (u64) -> (P, Vec<f64>), t1: f64, floor: f64, a: Setup) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let w = bde.Stiff.new(system(0).0)
+    let o = bde.Options { rtol: a.rtol, atol: floor * a.rtol }
+    let best = std.f64.INFINITY
+    let last = Outcome.new()
+    for _ in 0..a.repeats {
+        let t = std.perf.now_ns()
+        let all = bde.solve_batch_with(a.method == "lanes", a.chosen(), count, system, 0.0, t1, o, mut w, [])
+        best = best.min((std.perf.now_ns() - t).to_f64() / 1e9)
+        last = Outcome.new()
+        for s in all { last.add(s.report, s.y) }
+    }
+    finish(last, best, floor, a)?
+}
+
+/// Prints a line of JSON, or writes the reference.
+priv fn finish(last: Outcome, best: f64, floor: f64, a: Setup) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if a.method == "reference" {
+        let bytes = std.bytes.Bytes.new()
+        for v in last.y { bytes.push_u64_le(v.to_bits()) }
+        return std.sys.Fs.write(a.file, bytes.into_vec())?
+    }
+    let raw = std.sys.Fs.read(a.file)?
+    let error = if raw.len() == 8 * last.y.len() { 0.0 } else { std.f64.INFINITY }
+    for i in 0..raw.len() / 8 {
+        let exact = std.f64.from_bits(std.bytes.load_u64_le(raw, 8 * i))
+        if i < last.y.len() { error = error.max((last.y[i] - exact).abs() / (floor + exact.abs())) }
+    }
+    std.sys.Stdio.write_out("{\"steps\": ${last.steps}, \"rejected\": ${last.rejected}, \"factorisations\": ${last.factorisations}, \"evaluations\": ${last.evals}, \"events\": ${last.events}, \"failed\": ${last.bad}, \"error\": $error, \"seconds\": $best}\n")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow, models.Bad } {
+    let args = std.os.args()
+    if args.len() < 5 {
+        std.sys.Stdio.write_out("problem method rtol repeats reference [network file]\n")?
+        return
+    }
+    let a = Setup { method: args[1].clone(), rtol: std.num.parse_f64(args[2])?, repeats: std.num.parse_u64(args[3])?, file: args[4].clone() }
+    match args[0] {
+        "robertson" => one(mut models.Robertson {}, [1.0, 0.0, 0.0], 1e4, 1e-6, a)?
+        "ball" => one(mut Ball {}, [1.0, 0.0], 2.5, 1.0, a)?
+        "bruss2048" => {
+            let p = models.Brusselator.new(32)
+            one(mut p, p.start(), 10.0, 1.0, a)?
+        }
+        "foodweb" => {
+            let p = models.FoodWeb.new(20)
+            one(mut p, p.start(), 0.01, 1.0, a)?
+        }
+        "dosing" => provide { std.tasks.PoolTasks } { many(256, models.dosing, 336.0, 1e-2, a)? }
+        _ => {
+            let p = models.Network.read(std.sys.Fs.read_text(args[5])?)?
+            one(mut p, p.start(), 10.0, 1.0, a)?
+        }
+    }
+}

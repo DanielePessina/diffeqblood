@@ -1,0 +1,164 @@
+/// Loops over whole states.
+namespace bde
+
+/// Loops over so few states have code of their own for each number: a loop over five states takes longer to start than to run, and with
+/// a number that the compiler knows it needs no loop. So `f` only chooses, and `f_of` does the work.
+const HANDFUL: u64 = 8
+
+/// `out = base + sum_j c_j k_j`, where `k_j` is the `j`-th state stored in `k`. Skips `c_j = 0`, so that a
+/// stage which is not used cannot spoil the sum. If `out` is shorter than a state, only this part is computed.
+@overflow(wrap)
+priv fn sum_up(mut out: [f64], base: [f64], k: [f64], c: [f64]) {
+    let n = base.len()
+    if n > 0 && n <= HANDFUL && out.len() == n {
+        match n {
+            1 => sum_up_few(1, mut out, base, k, c)
+            2 => sum_up_few(2, mut out, base, k, c)
+            3 => sum_up_few(3, mut out, base, k, c)
+            4 => sum_up_few(4, mut out, base, k, c)
+            5 => sum_up_few(5, mut out, base, k, c)
+            6 => sum_up_few(6, mut out, base, k, c)
+            7 => sum_up_few(7, mut out, base, k, c)
+            _ => sum_up_few(8, mut out, base, k, c)
+        }
+        return
+    }
+    let count = out.len()
+    let i: u64 = 0
+    // Sixteen numbers at a time.
+    while i + 16 <= count {
+        let b = base[i..i + 16]
+        let a0 = std.simd.f64x4.load_slice(b, 0)
+        let a1 = std.simd.f64x4.load_slice(b, 4)
+        let a2 = std.simd.f64x4.load_slice(b, 8)
+        let a3 = std.simd.f64x4.load_slice(b, 12)
+        for j in 0..c.len() {
+            if c[j] == 0.0 { continue }
+            let v = std.simd.f64x4.splat(c[j])
+            let kj = k[j * n + i..j * n + i + 16]
+            a0 = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(kj, 0), a0)
+            a1 = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(kj, 4), a1)
+            a2 = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(kj, 8), a2)
+            a3 = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(kj, 12), a3)
+        }
+        std.simd.f64x4.store_slice(a0, mut out, i)
+        std.simd.f64x4.store_slice(a1, mut out, i + 4)
+        std.simd.f64x4.store_slice(a2, mut out, i + 8)
+        std.simd.f64x4.store_slice(a3, mut out, i + 12)
+        i += 16
+    }
+    // Then four at a time.
+    while i + 4 <= count {
+        let a = std.simd.f64x4.load_slice(base, i)
+        for j in 0..c.len() { if c[j] != 0.0 { a = std.simd.f64x4.fma(std.simd.f64x4.splat(c[j]), std.simd.f64x4.load_slice(k, j * n + i), a) } }
+        std.simd.f64x4.store_slice(a, mut out, i)
+        i += 4
+    }
+    // Then the last few, one by one.
+    while i < count {
+        let sum = base[i]
+        for j in 0..c.len() { if c[j] != 0.0 { sum = std.f64.fma(c[j], k[j * n + i], sum) } }
+        out[i] = sum
+        i += 1
+    }
+}
+
+/// As `sum_up` for few states: stage by stage.
+@inline(always) @overflow(wrap)
+priv fn sum_up_few(n: u64, mut out: [f64], base: [f64], k: [f64], c: [f64]) {
+    let sums = [0.0f64; 8]
+    for i in 0..n { sums[i] = base[i] }
+    for j in 0..c.len() {
+        if c[j] == 0.0 { continue }
+        let kj = k[j * n..(j + 1) * n]
+        for i in 0..n { sums[i] = std.f64.fma(c[j], kj[i], sums[i]) }
+    }
+    for i in 0..n { out[i] = sums[i] }
+}
+
+/// As `sum_up`, only for the numbers `which`, and the same to the last bit.
+@overflow(wrap)
+priv fn sum_up_some(which: [u64], mut out: [f64], base: [f64], k: [f64], c: [f64]) {
+    for i in which {
+        let sum = base[i]
+        for j in 0..c.len() { if c[j] != 0.0 { sum = std.f64.fma(c[j], k[j * base.len() + i], sum) } }
+        out[i] = sum
+    }
+}
+
+/// `sum_e values_e x[rows_e]`: a column of a sparse matrix times `x`. Four sums at a time, as an addition can start before the last one is done.
+@inline @overflow(wrap)
+priv fn column_times(rows: [u64], values: [f64], x: [f64]) -> f64 {
+    let n = rows.len()
+    let v = values[0..n]
+    let (a, b, c, d) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let e: u64 = 0
+    while e + 4 <= n {
+        a = std.f64.fma(v[e], x[rows[e]], a)
+        b = std.f64.fma(v[e + 1], x[rows[e + 1]], b)
+        c = std.f64.fma(v[e + 2], x[rows[e + 2]], c)
+        d = std.f64.fma(v[e + 3], x[rows[e + 3]], d)
+        e += 4
+    }
+    while e < n {
+        a = std.f64.fma(v[e], x[rows[e]], a)
+        e += 1
+    }
+    (a + b) + (c + d)
+}
+
+/// The larger of two errors. If either is not a number, neither is the result: `max` would return the other one, and a
+/// step that went wrong would look good.
+@inline
+fn larger(a: f64, b: f64) -> f64 { if a >= b || a.is_nan() { a } else { b } }
+
+/// RMS of `x`, each component divided by the error allowed there: `atol + rtol max(|a|, |b|)`.
+@overflow(wrap)
+priv fn scaled_norm(x: [f64], a: [f64], b: [f64], o: Options) -> f64 {
+    let n = x.len()
+    let lanes = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    // Sum of squares, four numbers at a time.
+    while i + 4 <= n {
+        let u = std.simd.f64x4.load_slice(a, i)
+        let v = std.simd.f64x4.load_slice(b, i)
+        let big = std.simd.f64x4.max(std.simd.f64x4.abs(u), std.simd.f64x4.abs(v))
+        let r = std.simd.f64x4.load_slice(x, i) / std.simd.f64x4.fma(std.simd.f64x4.splat(o.rtol), big, o.floors(i))
+        lanes = std.simd.f64x4.fma(r, r, lanes)
+        i += 4
+    }
+    let sum = std.simd.f64x4.reduce_add(lanes)
+    // The numbers that are left.
+    while i < n {
+        let r = x[i] / (o.floor(i) + o.rtol * a[i].abs().max(b[i].abs()))
+        sum += r * r
+        i += 1
+    }
+    // Root of the mean.
+    (sum / n.to_f64()).sqrt()
+}
+
+/// One over the error allowed in each state, for `per`.
+@inline
+priv fn allow(y: [f64], o: Options, mut per: [f64]) {
+    let n = y.len()
+    match n {
+        1 => allow_of(1, y, o, mut per)
+        2 => allow_of(2, y, o, mut per)
+        3 => allow_of(3, y, o, mut per)
+        4 => allow_of(4, y, o, mut per)
+        5 => allow_of(5, y, o, mut per)
+        6 => allow_of(6, y, o, mut per)
+        7 => allow_of(7, y, o, mut per)
+        8 => allow_of(8, y, o, mut per)
+        _ => allow_of(n, y, o, mut per)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn allow_of(n: u64, y: [f64], o: Options, mut per: [f64]) {
+    for i in 0..n { per[i] = 1.0 / (o.floor(i) + o.rtol * y[i].abs()) }
+}
+
+@inline
+priv fn copy(mut to: [f64], from: [f64]) { for i in 0..from.len() { to[i] = from[i] } }

@@ -1,0 +1,6 @@
+/// Sparse LU for many matrices with the same pattern, as implicit ODE solvers need.
+Package {
+    name: "lu"
+    version: "0.0.1"
+    caps: []
+}

@@ -1,0 +1,147 @@
+/// Who solves the linear systems of BDF: GMRES, or the sparse LU.
+///
+/// LU pays for its factors, which then serve many steps. GMRES pays for each system, and more if it is stiffer. How stiff is only
+/// known on the way, so GMRES begins, and we keep two accounts: what it has cost, and what LU would have cost in the same steps. As soon as GMRES
+/// is the dearer one, LU takes over. When the steps have become much shorter, GMRES gets another turn.
+///
+/// The accounts count operations and not seconds, so the same solve always goes the same way.
+///
+/// GMRES gets its products in one of two ways: by a Jacobian, or by differences, one `f` for each. The second needs no Jacobian at all. A model
+/// that says how much work its `f` is gets the cheaper one. If all states act on all, a product by the Jacobian reads the whole matrix, and an
+/// `f` with shared sums can be far cheaper than that.
+namespace bde
+
+/// What GMRES does with fewer states than this hardly matters, as their LU is very cheap.
+priv const FEW: u64 = 100
+
+/// The same if all states act on all, where the LU costs far more.
+priv const FEW_FULL: u64 = 40
+
+/// GMRES gets another turn when `c` is this part of what it was when LU took over.
+priv const SHORTER: f64 = 0.25
+
+/// With GMRES, a sparse Jacobian of the model is used for this many steps, and not for `AGE`: without factors, a new one costs little.
+priv const RENEW: u64 = 10
+
+/// Products are by differences if an `f` takes less than this part of a product by the Jacobian. Below 1, as the costs are only roughly known.
+priv const CHEAPER: f64 = 0.8
+
+/// Who solves the linear systems of BDF. The other methods always use the LU, and so does BDF where it cannot do without: with a mass matrix, so for
+/// DAEs too, for derivatives, and if a state is left out of the error control.
+@derive(Copy, Eq, Show)
+pub enum LinearSolver {
+    /// The one that takes less work. It can change during a solve.
+    Auto
+    Lu
+    Gmres
+}
+
+/// The work of each part, in nanoseconds on an M1 Pro. Measured on the models of the comparison from 128 to 32,768 states, where these are
+/// within a factor of 2 of the truth. On another computer all of them change, but their ratios less.
+@derive(Copy)
+priv struct Costs {
+    /// New factors, and the Jacobian for them if GMRES does not need one.
+    factor: f64 = 0.0
+    solve: f64 = 0.0
+    product: f64 = 0.0
+    pair: f64 = 0.0
+}
+
+/// A product by the Jacobian. A full one is read without indices.
+priv fn by_jacobian(l: Linear) -> f64 { (if l.model.is_full() { 0.15 } else { 0.4 }) * l.jac.len().to_f64() + 2.0 * l.n.to_f64() + 200.0 }
+
+/// The share of each product in making the Jacobian. A full one is made less often.
+priv fn share(l: Linear) -> f64 { (if l.model.is_full() { 0.05 } else { 0.1 }) * l.jac.len().to_f64() }
+
+/// A product by differences, if an `f` takes `work` operations: see `Problem.work`. Calling the model takes some time too.
+priv fn by_differences(work: f64) -> f64 { 0.15 * work + 500.0 }
+
+priv fn Costs.new(l: Linear, product: f64, free: bool) -> Costs {
+    let (stored, blocks) = (l.plan.stored().to_f64(), l.plan.blocks().to_f64())
+    let jacobian = if free { 0.8 * l.jac.len().to_f64() } else { 0.0 }
+    Costs { factor: l.plan.flops() / 30.0 + 1.5 * stored + 60.0 * blocks + jacobian, solve: 0.3 * stored + 8.0 * blocks + 2.0 * l.n.to_f64(), product, pair: 0.3 * l.n.to_f64() }
+}
+
+struct Turns {
+    /// Whether it is the turn of GMRES.
+    gmres: bool
+    /// Whether the turns can change.
+    auto: bool
+    /// Whether GMRES gets its products by differences.
+    differences: bool
+    /// For how many steps GMRES uses a Jacobian of the model.
+    oldest: u64
+    costs: Costs
+    /// The two accounts, since LU would have made its last factors.
+    spent: f64 = 0.0
+    lu: f64 = 0.0
+    /// The `c` of these factors, and how many attempts at a step ago that was.
+    c_of: f64 = 0.0
+    age: u64 = 0
+    /// The `c` when LU took over.
+    lost_at: f64 = 0.0
+}
+
+/// After how many rounds of correction new factors would have cost as much.
+fn rounds_for_factors(l: Linear) -> f64 {
+    let costs = Costs.new(l, by_jacobian(l), false)
+    costs.factor / (costs.solve + costs.product)
+}
+
+/// `wanted`: the solve is for derivatives too.
+fn Turns.new<P: Problem>(p: P, mut w: Stiff, o: Options, wanted: bool) -> Turns {
+    let n = w.linear.n
+    // GMRES measures in units of the allowed error, so every state needs one.
+    let can = w.linear.mass.len() == 0 && !wanted && o.linear != .Lu
+    for i in 0..n { can = can && o.floor(i).is_finite() }
+    let full = w.linear.model.is_full()
+    let slope = by_jacobian(w.linear)
+    let difference = match p.work() {
+        .Some(work) => by_differences(work)
+        .None => std.f64.INFINITY
+    }
+    let differences = can && difference < CHEAPER * (slope + share(w.linear))
+    let auto = can && o.linear == .Auto && n >= (if full { FEW_FULL } else { FEW })
+    let costs = Costs {}
+    if auto {
+        w.linear.ready()
+        costs = Costs.new(w.linear, if differences { difference } else { slope }, differences)
+    }
+    let gmres = auto || (can && o.linear == .Gmres)
+    if gmres { w.gmres.fit(n) }
+    // A full one costs as much to make as many products, so it is kept as long as LU would keep it.
+    Turns { gmres, auto, differences, oldest: if full { AGE } else { RENEW }, costs }
+}
+
+/// Whether the linear systems need no Jacobian now.
+fn Turns.free(s: Turns) -> bool { s.gmres && s.differences }
+
+/// Before each attempt at a step.
+fn Turns.attempt(mut s: Turns, c: f64) {
+    if !s.auto { return }
+    if !s.gmres && c.abs() < SHORTER * s.lost_at {
+        s.gmres = true
+        s.c_of = 0.0
+    }
+    // LU would make new factors here, so the accounts begin again.
+    if (c / s.c_of - 1.0).abs() > DRIFT || s.age >= AGE {
+        s.c_of = c
+        s.age = 0
+        s.spent = 0.0
+        s.lu = s.costs.factor
+    }
+    s.age += 1
+}
+
+/// `Gmres.solve`, and what it cost. Afterwards it may be the turn of the LU. False: `b` is of no use.
+fn Turns.solve(mut s: Turns, mut g: Gmres, f: ([f64], mut [f64]) -> (), y: [f64], fy: [f64], c: f64, mut b: [f64], per: [f64], enough: f64) -> bool {
+    let (products, pairs) = (g.products, g.pairs)
+    let good = g.solve(Near { used: s.differences, y, f: fy }, f, c, mut b, per, enough)
+    s.spent += (g.products - products).to_f64() * s.costs.product + (g.pairs - pairs).to_f64() * s.costs.pair
+    s.lu += s.costs.solve
+    if s.auto && (!good || s.spent > s.lu) {
+        s.gmres = false
+        s.lost_at = c.abs()
+    }
+    good
+}

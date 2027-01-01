@@ -1,0 +1,124 @@
+/// Where a solve with a mass matrix starts, also after an event or a dose: on the constraints, with a known slope.
+namespace bde
+
+/// Brings `y` to a state that the model allows, and puts the slope `y'` there in `w.ft`.
+///
+/// If `M` is singular, some combinations of `f(t, y)` have to be zero. A step of implicit Euler,
+/// `M (y - y0) = tiny f(t, y)`, sees to that and leaves `M y`, what the model remembers, almost alone.
+/// The small part that is really progress in time is taken back at the end.
+///
+/// False if there is no such state nearby. Otherwise `J` is ready, with the factors of `M / tiny - J`.
+fn Stiff.settle<P: Problem>(mut w: Stiff, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, span: f64, mut y: [f64], o: Options) -> bool {
+    let n = y.len()
+    let y0 = y.to_vec()
+    // The end can be very close, as after an event just before a dose. The times used here still have to differ.
+    let shortest = 1e-6 * t.abs()
+    let dir = if span < 0.0 { -1.0 } else { 1.0 }
+    let tiny = dir * 1e-9 * span.abs().max(shortest)
+    // Try a tiny step; if that does not work or the state moves too far, an even smaller one. In a solve to 1e11 the first one is 100, which
+    // is not tiny at all for a model that is fast at the start.
+    for _ in 0u64..8 {
+        // Move the state onto the constraints.
+        copy(mut y, y0)
+        if !w.project(mut p, ask, t + tiny, tiny, y0, mut y, o) {
+            tiny *= 1e-3
+            continue
+        }
+        // The slope, in two rounds, as if the constraints did not depend on the time.
+        let change = Vec.filled(n, 0.0f64)
+        std.slice.fill(mut w.ft, 0.0)
+        w.better_slope(tiny, change)
+        w.better_slope(tiny, change)
+        // A constraint that depends on the time moves its states along. See how it changes in a time in which the states do not change much.
+        if !p.autonomous() {
+            let slow = 1e-3 * scaled_norm(y, y, y, o) / scaled_norm(w.ft, y, y, o)
+            let from = t + tiny
+            let dt = (from + dir * (1e4 * tiny.abs()).min(if slow > 0.0 { slow } else { std.f64.INFINITY }).max(1e-5 * shortest)) - from
+            rhs(mut p, ask, from + dt, y, mut change)
+            rhs(mut p, ask, from + 2.0 * dt, y, mut w.r)
+            w.linear.evals += 2
+            for i in 0..n { change[i] = (4.0 * change[i] - 3.0 * w.f[i] - w.r[i]) / (2.0 * dt) }
+            w.better_slope(tiny, change)
+            std.slice.fill(mut change, 0.0)
+            w.better_slope(tiny, change)
+        }
+        if !all_finite(w.ft) { return false }
+        // How far the state moves in the tiny step.
+        let moved = tiny.abs() * scaled_norm(w.ft, y, y, o)
+        // Taking the progress back is exact but for its square.
+        if moved <= 1e-3 || moved * moved * o.rtol <= 1e-3 {
+            if w.linear.singular { for i in 0..n { y[i] -= tiny * w.ft[i] } } else { copy(mut y, y0) }
+            // f and the slope at the final state.
+            rhs(mut p, ask, t, y, mut w.f)
+            w.linear.evals += 1
+            w.better_slope(tiny, change)
+            return all_finite(w.ft)
+        }
+        // It moved too far: a smaller step.
+        tiny *= 1e-3
+    }
+    false
+}
+
+/// Brings `M y'` closer to `w.f`, for the slope in `w.ft`; again and again, until `tiny` does not matter to it.
+/// The first time, `change` moves the states that only the constraints hold.
+priv fn Stiff.better_slope(mut w: Stiff, tiny: f64, change: [f64]) {
+    // What the slope still misses in each equation.
+    w.linear.mass_times(w.ft, mut w.b)
+    for i in 0..change.len() { w.b[i] = change[i] + if w.linear.bare[i] { 0.0 } else { (w.f[i] - w.b[i]) / tiny } }
+    // Solve for the change of the slope.
+    w.linear.solve(mut w.b)
+    for i in 0..change.len() { w.ft[i] += w.b[i] }
+}
+
+/// Newton's method for that step of implicit Euler. Leaves `f(t, y)` in `w.f`.
+priv fn Stiff.project<P: Problem>(mut w: Stiff, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, tiny: f64, y0: [f64], mut y: [f64], o: Options) -> bool {
+    let n = y.len()
+    let previous = std.f64.INFINITY
+    let have = false
+    for _ in 0u64..50 {
+        // f at the present state.
+        rhs(mut p, ask, t, y, mut w.f)
+        w.linear.evals += 1
+        if !all_finite(w.f) { return false }
+        // The Jacobian (df/dy) and the factors, if new ones are needed.
+        if !have {
+            w.linear.differentiate(mut p, ask, t, y, w.f, o)
+            if !w.linear.factor(ask, 1.0 / tiny) { return false }
+            have = true
+        }
+        // Not a DAE: there are no constraints to move onto.
+        if !w.linear.singular { return true }
+        // How much the equation is missed by.
+        for i in 0..n { w.r[i] = (y[i] - y0[i]) / tiny }
+        w.linear.mass_times(w.r, mut w.b)
+        for i in 0..n { w.b[i] = w.f[i] - w.b[i] }
+        // Solve for a correction, and measure it.
+        w.linear.solve(mut w.b)
+        let size = scaled_norm(w.b, y, y, o)
+        if !size.is_finite() { return false }
+        // Apply the correction.
+        for i in 0..n { y[i] += w.b[i] }
+        // Good enough, or as good as rounding allows.
+        if size <= 1e-4 || (size <= 1.0 && size >= 0.5 * previous) {
+            rhs(mut p, ask, t, y, mut w.f)
+            w.linear.evals += 1
+            return all_finite(w.f)
+        }
+        // A Jacobian that no longer helps is replaced.
+        have = size < 0.1 * previous
+        previous = size
+    }
+    false
+}
+
+/// A careful first step size, from the slope in `slope`.
+priv fn first_size(slope: [f64], y: [f64], t: f64, span: f64, o: Options) -> f64 {
+    // Sizes of the state and its slope, in units of the tolerance.
+    let (size, speed) = (scaled_norm(y, y, y, o), scaled_norm(slope, y, y, o))
+    // A step that changes the state by about 1%.
+    let h = 0.01 * size.max(1e-3) / speed
+    // But normally at most a thousandth of the way.
+    let most = (1e-3 * span).max(4.0 * least_step(t)).min(span)
+    if h.is_finite() { h.min(most) } else { most }
+}

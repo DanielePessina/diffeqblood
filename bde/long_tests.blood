@@ -1,0 +1,105 @@
+/// The size of a step has nothing to do with the length of the solve; and if a solve has to give up, it says why.
+namespace bde
+
+/// Solves Robertson's problem from `t0` to `t1`, and checks the end against `exact`.
+priv fn check_far(method: Method, move p: Chemistry, t0: f64, t1: f64, tol: f64, exact: [f64]) {
+    let y: Vec<f64> = [1.0, 0.0, 0.0]
+    // The sum in the DAE rounds at 1e-16, and BDF cannot get a state from it that is better.
+    let atol = if p.dae && method == .Bdf { (1e-8 * tol).max(1e-16) } else { 1e-8 * tol }
+    let o = Options { rtol: tol, atol, max_steps: 1000000 }
+    let r = integrate(method, mut p, mut y, t0, t1, o, mut Stiff.new(p), mut Saves.none())
+    assert r.status == .Success && r.t == t1
+    // The error of the methods of low order falls more slowly than the tolerance.
+    for i in 0u64..3 { assert (y[i] / exact[i] - 1.0).abs() < 100.0 * tol.pow(0.8) }
+}
+
+/// At t = 1e11: F. Mazzia and C. Magherini, Test Set for Initial Value Problem Solvers, problem ROBER.
+const ROBERTSON: [f64; 3] = [0.2083340149701255e-7, 0.8333360770334713e-13, 0.9999999791665050]
+
+test "a solve to 1e11 that starts fast, as an ODE" {
+    for method in ALL {
+        if is_one_of(method, EXPLICIT) { continue }
+        for tol in [1e-6f64, 1e-8] { check_far(method, Chemistry { dae: false }, 0.0, 1e11, tol, ROBERTSON) }
+    }
+}
+
+test "a solve to 1e11 that starts fast, as a DAE" {
+    for method in FOR_DAES {
+        for tol in [1e-6f64, 1e-8] { check_far(method, Chemistry { dae: true }, 0.0, 1e11, tol, ROBERTSON) }
+    }
+}
+
+test "a solve to 1e11 at 1e-10, as an ODE" {
+    for method in ALL {
+        if is_one_of(method, EXPLICIT) { continue }
+        check_far(method, Chemistry { dae: false }, 0.0, 1e11, 1e-10, ROBERTSON)
+    }
+}
+
+test "a solve to 1e11 at 1e-10, as a DAE" {
+    for method in FOR_DAES {
+        check_far(method, Chemistry { dae: true }, 0.0, 1e11, 1e-10, ROBERTSON)
+    }
+}
+
+test "a long solve backwards, and a start far from zero" {
+    // E. Hairer and G. Wanner, Solving Ordinary Differential Equations II, section IV.10, after a time of 40.
+    let near: Vec<f64> = [0.7158270687193941, 9.185534764557343e-6, 0.2841637457458413]
+    for method in ALL {
+        if is_one_of(method, EXPLICIT) { continue }
+        for dae in [false, true] {
+            if dae && method == .Rosenbrock23 { continue }
+            check_far(method, Chemistry { dae, way: -1.0 }, 0.0, -1e11, 1e-6, ROBERTSON)
+            check_far(method, Chemistry { dae }, 1e5, 1e5 + 40.0, 1e-6, near)
+            check_far(method, Chemistry { dae, way: -1.0 }, -1e5, -1e5 - 40.0, 1e-6, near)
+        }
+    }
+}
+
+/// `x' = -x` and `0 = z - x - sin t`.
+@derive(Copy)
+priv struct Waves {}
+impl Problem for Waves {
+    fn size(p: Waves) -> u64 { 2 }
+    fn rhs(mut p: Waves, t: f64, y: [f64], mut out: [f64]) {
+        out[0] = -y[0]
+        out[1] = y[1] - y[0] - t.sin()
+    }
+    fn mass(p: Waves, mut out: [f64]) -> bool {
+        out[0] = 1.0
+        true
+    }
+}
+
+test "where a DAE starts and how fast does not depend on where it ends" {
+    let p = Waves {}
+    let w = Stiff.new(p)
+    for span in [1e-6f64, 1.0, 1e6, 1e11, -1.0, -1e11] {
+        let y: Vec<f64> = [2.0, 0.0]
+        assert w.settle(mut p, never, 1.0, span, mut y, Options { rtol: 1e-6, atol: 1e-6 })
+        assert (y[0] - 2.0).abs() < 1e-8 && (y[1] - 2.0 - 1.0f64.sin()).abs() < 1e-6
+        assert (w.ft[0] + 2.0).abs() < 1e-4 && (w.ft[1] + 2.0 - 1.0f64.cos()).abs() < 1e-4
+    }
+}
+
+/// `y' = 1`, but no number after t = 0.5.
+@derive(Copy)
+priv struct Broken {}
+impl Problem for Broken {
+    fn size(p: Broken) -> u64 { 1 }
+    fn rhs(mut p: Broken, t: f64, y: [f64], mut out: [f64]) { out[0] = if t > 0.5 { std.f64.NAN } else { 1.0 } }
+}
+
+test "a solve that has to give up says why" {
+    for method in ALL {
+        // Beyond 0.5 nothing is finite.
+        let (p, y) = (Broken {}, [0.0f64])
+        let r = integrate(method, mut p, mut y, 0.0, 1.0, Options {}, mut Stiff.new(p), mut Saves.none())
+        assert r.status == .NonFinite && (r.t - 0.5).abs() < 1e-7
+        // So far from zero, the time cannot move by less than 1e-5. This start needs that, but each number is finite.
+        let q = Chemistry { dae: false }
+        let z: Vec<f64> = [1.0, 0.0, 0.0]
+        r = integrate(method, mut q, mut z, 1e11, 1.1e11, Options { rtol: 1e-12, atol: 1e-18 }, mut Stiff.new(q), mut Saves.none())
+        assert r.status == .StepTooSmall
+    }
+}

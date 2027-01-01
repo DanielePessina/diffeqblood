@@ -1,0 +1,557 @@
+namespace bde
+
+/// y0' = -y0 + y1 + t and so on: linear, coupled, and with `t` in it. Solved with a tiny step as reference.
+@derive(Copy)
+priv struct Wave { calls: u64 }
+impl Problem for Wave {
+    fn size(p: Wave) -> u64 { 3 }
+    fn rhs(mut p: Wave, t: f64, y: [f64], mut out: [f64]) {
+        p.calls += 1
+        out[0] = y[1] * y[2] + (3.0 * t).sin()
+        out[1] = -y[0] * y[2] - 0.5 * y[1] * y[1]
+        out[2] = -0.5 * y[0] * y[1] + 0.3 * t * y[2]
+    }
+    fn jacobian(mut p: Wave, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = 0.0
+        out[1] = -y[2]
+        out[2] = -0.5 * y[1]
+        out[3] = y[2]
+        out[4] = -y[1]
+        out[5] = -0.5 * y[0]
+        out[6] = y[1]
+        out[7] = -y[0]
+        out[8] = 0.3 * t
+        true
+    }
+}
+
+priv fn wave_start() -> Vec<f64> { [1.0, 0.3, 0.9] }
+
+/// States at 0, 1/23, .., 1, one after another.
+priv fn wave_times() -> Vec<f64> {
+    let v = Vec.new<f64>()
+    for i in 0u64..=23 { v.push(i.to_f64() / 23.0) }
+    v
+}
+priv fn wave_exact() -> Vec<f64> {
+    let p = Wave { calls: 0 }
+    let work = Work.new()
+    let y = wave_start()
+    let all = y.clone()
+    let times = wave_times()
+    for i in 1..times.len() {
+        solve<Dopri5>({ t, y, out => p.rhs(t, y, mut out) }, mut y, times[i - 1], times[i], Options { rtol: 1e-13, atol: 1e-13 }, mut work)
+        for v in y { all.push(v) }
+    }
+    all
+}
+
+/// Solves from 0 to 1 with equal steps, which this tolerance never refuses.
+priv fn rosenbrock_steps<M: Rosenbrock, P: Problem>(mut p: P, steps: u64, mut y: [f64], mut saves: Saves) -> Report {
+    let w = Stiff.new(p)
+    let h = 1.0 / steps.to_f64()
+    rosenbrock<M, P>(mut p, never, mut y, 0.0, 1.0, Options { rtol: 1e30, atol: 1e30, h0: h, h_max: h }, mut w, mut saves)
+}
+
+/// The same. Newton's method goes on until 1e-15, so that only the error of the method is left.
+priv fn dirk_steps<M: Dirk, P: Problem>(mut p: P, steps: u64, mut y: [f64], mut saves: Saves) -> Report {
+    let w = Stiff.new(p)
+    let h = 1.0 / steps.to_f64()
+    dirk_with<M, P>(1e-45, mut p, never, mut y, 0.0, 1.0, Options { rtol: 1e30, atol: 1e30, h0: h, h_max: h }, mut w, mut saves)
+}
+
+/// The error at the end after `steps` equal steps, and the largest one at the times in between. `exact` has
+/// the states at `wave_times`.
+priv fn error_after(run: (u64, mut [f64], mut Saves) -> Report, steps: u64, exact: [f64]) -> (f64, f64) {
+    let saves = Saves.at(wave_times())
+    let n = exact.len() / saves.times.len()
+    let y = exact[0..n].to_vec()
+    let r = run(steps, mut y, mut saves)
+    assert r.status == .Success
+    assert r.accepted == steps
+    let (end, most) = (0.0f64, 0.0f64)
+    for i in 0..n { end = end.max((y[i] - exact[exact.len() - n + i]).abs()) }
+    for i in 0..exact.len() { most = most.max((saves.states[i] - exact[i]).abs()) }
+    (end, most)
+}
+
+/// Halving the step must divide the error by about `2^order`, and between steps by `2^between`.
+priv fn check_order(run: (u64, mut [f64], mut Saves) -> Report, exact: [f64], order: u64, between: u64, steps: u64) {
+    let (a, am) = error_after(run, steps, exact)
+    let (b, bm) = error_after(run, 2 * steps, exact)
+    assert (a / b).log2() > order.to_f64() - 0.35
+    assert (am / bm).log2() > between.to_f64() - 0.35
+}
+
+priv fn check_rosenbrock<M: Rosenbrock>(steps: u64) {
+    let order = Rosenbrock.order<M>()
+    check_order({ k, y, s => rosenbrock_steps<M, Wave>(mut Wave { calls: 0 }, k, mut y, mut s) }, wave_exact(), order, order - 1, steps)
+}
+
+test "Rosenbrock methods have their orders" {
+    check_rosenbrock<Rosenbrock23>(40)
+    check_rosenbrock<Rodas3P>(40)
+    check_rosenbrock<Rodas4>(20)
+    check_rosenbrock<Rodas4P>(20)
+    check_rosenbrock<Rodas4P2>(20)
+    check_rosenbrock<Rodas5>(10)
+    check_rosenbrock<Rodas5P>(10)
+    check_rosenbrock<Rodas6P>(5)
+}
+
+/// As `wave_error`, for the stages of Radau IIA. `radau` itself has no fixed steps: a tolerance that accepts
+/// every step would also stop Newton's method early.
+priv fn radau_error(steps: u64, exact: [f64]) -> (f64, f64) {
+    let p = Wave { calls: 0 }
+    let w = Stiff.new(p)
+    let s = Stages.new(3)
+    std.slice.fill(mut s.per, 1.0)
+    let y = wave_start()
+    let z: Vec<f64> = [0.0, 0.0, 0.0]
+    let h = 1.0 / steps.to_f64()
+    let (next, most) = (1u64, 0.0f64)
+    for k in 0..steps {
+        let t = k.to_f64() * h
+        p.rhs(t, y, mut w.f)
+        w.linear.differentiate(mut p, never, t, y, w.f, Options {})
+        assert factor_both(mut w, never, h)
+        Stages.guess(mut s, w.zero, [], 1.0)
+        assert Stages.newton(mut s, mut w, mut p, never, t, h, y, 1e-13)
+        while next < 24 && next.to_f64() / 23.0 <= t + h + 1e-12 {
+            collocation(mut z, y, s.z, (next.to_f64() / 23.0 - t) / h)
+            for i in 0u64..3 { most = most.max((z[i] - exact[3 * next + i]).abs()) }
+            next += 1
+        }
+        for i in 0u64..3 { y[i] += s.z[6 + i] }
+    }
+    assert next == 24
+    let end = 0.0f64
+    for i in 0u64..3 { end = end.max((y[i] - exact[69 + i]).abs()) }
+    (end, most)
+}
+
+test "Radau IIA has order 5 at steps and 3 between them" {
+    let exact = wave_exact()
+    let (a, am) = radau_error(10, exact)
+    let (b, bm) = radau_error(20, exact)
+    assert (a / b).log2() > 4.65
+    assert (am / bm).log2() > 2.65
+}
+
+/// `2 a' + b' = f(t, a, b)` and `b = a^2 + sin t`, whose solution is `a = cos t`. The mass matrix is singular
+/// and not diagonal, and the equation without a derivative depends on the time.
+@derive(Copy)
+priv struct Tied { calls: u64 }
+impl Problem for Tied {
+    fn size(p: Tied) -> u64 { 2 }
+    fn rhs(mut p: Tied, t: f64, y: [f64], mut out: [f64]) {
+        p.calls += 1
+        let (s, c) = (t.sin(), t.cos())
+        out[0] = -2.0 * s + c - 2.0 * c * s - 3.0 * (y[0] - c) * y[1]
+        out[1] = y[1] - y[0] * y[0] - s
+    }
+    fn mass(p: Tied, mut out: [f64]) -> bool {
+        out[0] = 2.0
+        out[2] = 1.0
+        true
+    }
+}
+
+priv fn tied_exact() -> Vec<f64> {
+    let all = Vec.new<f64>()
+    for t in wave_times() {
+        all.push(t.cos())
+        all.push(t.cos() * t.cos() + t.sin())
+    }
+    all
+}
+
+/// First as an ODE, then as a DAE, where the states between steps are of order 4 at most.
+priv fn check_dirk<M: Dirk>(steps: u64, dae_steps: u64) {
+    let (order, between) = (Dirk.order<M>(), Dirk.dense_order<M>())
+    check_order({ k, y, s => dirk_steps<M, Wave>(mut Wave { calls: 0 }, k, mut y, mut s) }, wave_exact(), order, between, steps)
+    check_order({ k, y, s => dirk_steps<M, Tied>(mut Tied { calls: 0 }, k, mut y, mut s) }, tied_exact(), order, std.num.min(between, 4), dae_steps)
+}
+
+test "diagonally implicit methods have their orders" {
+    check_dirk<TrBdf2>(40, 40)
+    check_dirk<Kvaerno3>(40, 40)
+    check_dirk<Kvaerno4>(20, 60)
+    check_dirk<Kvaerno5>(20, 30)
+    check_dirk<KenCarp4>(20, 20)
+    check_dirk<KenCarp5>(40, 30)
+}
+
+const ALL: [Method; 19] = [.Rosenbrock23, .Rodas3P, .Rodas4, .Rodas4P, .Rodas4P2, .Rodas5, .Rodas5P, .Rodas6P, .TrBdf2, .Kvaerno3, .Kvaerno4, .Kvaerno5, .KenCarp4, .KenCarp5, .Bdf, .Radau5, .Bs3, .Dopri5, .Tsit5]
+/// Those that solve equations without a derivative.
+const FOR_DAES: [Method; 15] = [.Rodas3P, .Rodas4, .Rodas4P, .Rodas4P2, .Rodas5, .Rodas5P, .Rodas6P, .TrBdf2, .Kvaerno3, .Kvaerno4, .Kvaerno5, .KenCarp4, .KenCarp5, .Bdf, .Radau5]
+
+/// The tolerance at which `method` has about the errors that the others have at `tol`. TR-BDF2 is only of order 2.
+fn same_error(method: Method, tol: f64) -> f64 { if method == .TrBdf2 { tol / 5.0 } else { tol } }
+/// Those of them that are explicit: only for problems that are not stiff.
+const EXPLICIT: [Method; 3] = [.Bs3, .Dopri5, .Tsit5]
+
+fn is_one_of(method: Method, list: [Method]) -> bool {
+    for m in list { if m == method { return true } }
+    false
+}
+
+/// Robertson's chemistry as an ODE, or with the third equation as the sum of the three, a DAE. With `way = -1` the time runs backwards.
+@derive(Copy)
+priv struct Chemistry { dae: bool, way: f64 = 1.0 }
+impl Problem for Chemistry {
+    fn size(p: Chemistry) -> u64 { 3 }
+    fn autonomous(p: Chemistry) -> bool { true }
+    fn rhs(mut p: Chemistry, t: f64, y: [f64], mut out: [f64]) {
+        let a = 0.04 * y[0] - 1e4 * y[1] * y[2]
+        let b = 3e7 * y[1] * y[1]
+        out[0] = -p.way * a
+        out[1] = p.way * (a - b)
+        out[2] = if p.dae { y[0] + y[1] + y[2] - 1.0 } else { p.way * b }
+    }
+    fn mass(p: Chemistry, mut out: [f64]) -> bool {
+        if !p.dae { return false }
+        out[0] = 1.0
+        out[4] = 1.0
+        true
+    }
+}
+
+test "Robertson, as an ODE and as a DAE, without a Jacobian from the model" {
+    // E. Hairer and G. Wanner, Solving Ordinary Differential Equations II, section IV.10, at t = 40.
+    let exact: Vec<f64> = [0.7158270687193941, 9.185534764557343e-6, 0.2841637457458413]
+    for dae in [false, true] {
+        for method in ALL {
+            let p = Chemistry { dae }
+            let w = Stiff.new(p)
+            let y: Vec<f64> = [1.0, 0.0, 0.0]
+            let none = Saves.none()
+            let r = integrate(method, mut p, mut y, 0.0, 40.0, Options { rtol: 1e-7, atol: 1e-11 }, mut w, mut none)
+            if dae && !is_one_of(method, FOR_DAES) {
+                assert r.status == .NotForDaes
+                continue
+            }
+            assert r.status == .Success
+            assert r.t == 40.0
+            for i in 0u64..3 {
+                assert (y[i] / exact[i] - 1.0).abs() < 3e-5
+            }
+        }
+    }
+}
+
+test "a finer tolerance gives a smaller error, forwards and backwards, also at the saved times" {
+    let exact = wave_exact()
+    for method in ALL {
+        let last = 1.0f64
+        for rtol in [1e-4f64, 1e-6, 1e-8] {
+            let p = Wave { calls: 0 }
+            let w = Stiff.new(p)
+            let y = wave_start()
+            let saves = Saves.at(wave_times())
+            let r = integrate(method, mut p, mut y, 0.0, 1.0, Options { rtol, atol: rtol }, mut w, mut saves)
+            assert r.status == .Success
+            // The work that is reported is the work that was done.
+            assert r.evals == p.calls
+            let e = 0.0f64
+            for i in 0u64..72 { e = e.max((saves.states[i] - exact[i]).abs()) }
+            // The error of a method of low order falls more slowly than its tolerance.
+            let factor = if method is .Rosenbrock23 | .Rodas3P | .TrBdf2 { rtol.pow(-0.35) } else { 60.0 }
+            assert e < factor * rtol
+            assert e < last
+            last = e
+            let none = Saves.none()
+            assert integrate(method, mut p, mut y, 1.0, 0.0, Options { rtol, atol: rtol }, mut w, mut none).status == .Success
+            for i in 0u64..3 { assert (y[i] - exact[i]).abs() < 5.0 * factor * rtol }
+        }
+    }
+}
+
+/// `y' = (y1, -y0)`, multiplied by the matrix `(2, 1; 1, 3)`.
+@derive(Copy)
+priv struct Mixed {}
+impl Problem for Mixed {
+    fn size(p: Mixed) -> u64 { 2 }
+    fn rhs(mut p: Mixed, t: f64, y: [f64], mut out: [f64]) {
+        out[0] = 2.0 * y[1] - y[0]
+        out[1] = y[1] - 3.0 * y[0]
+    }
+    fn mass(p: Mixed, mut out: [f64]) -> bool {
+        copy(mut out, [2.0, 1.0, 1.0, 3.0])
+        true
+    }
+}
+
+test "a mass matrix may have entries off the diagonal" {
+    for method in ALL {
+        let p = Mixed {}
+        let w = Stiff.new(p)
+        let y: Vec<f64> = [0.0, 1.0]
+        let r = integrate(method, mut p, mut y, 0.0, 2.0, Options { rtol: 1e-7, atol: 1e-7 }, mut w, mut Saves.none())
+        // The explicit methods take none.
+        assert r.status == if method is .Bs3 | .Dopri5 | .Tsit5 { Status.NotForDaes } else { .Success }
+        if r.status == .NotForDaes { continue }
+        assert (y[0] - 2.0f64.sin()).abs() < 3e-5
+        assert (y[1] - 2.0f64.cos()).abs() < 3e-5
+    }
+}
+
+test "a DAE whose mass matrix is not diagonal, also at the saved times" {
+    let exact = tied_exact()
+    for method in FOR_DAES {
+        for rtol in [1e-5f64, 1e-8] {
+            let p = Tied { calls: 0 }
+            let w = Stiff.new(p)
+            let y: Vec<f64> = [1.0, 1.0]
+            let saves = Saves.at(wave_times())
+            let r = integrate(method, mut p, mut y, 0.0, 1.0, Options { rtol, atol: rtol }, mut w, mut saves)
+            assert r.status == .Success
+            assert r.evals == p.calls
+            let e = 0.0f64
+            for i in 0..exact.len() { e = e.max((saves.states[i] - exact[i]).abs()) }
+            // The steps of these two are long for a polynomial of low order between them.
+            assert e < rtol * if method is .TrBdf2 | .KenCarp5 { 600.0 } else { 60.0 }
+        }
+    }
+}
+
+/// Height and speed of a ball that loses a fifth of its speed at each bounce.
+priv struct Ball { bounces: Vec<f64>, limit: u64 }
+impl Problem for Ball {
+    fn size(p: Ball) -> u64 { 2 }
+    fn rhs(mut p: Ball, t: f64, y: [f64], mut out: [f64]) {
+        out[0] = y[1]
+        out[1] = -9.81
+    }
+    fn events(p: Ball) -> u64 { 1 }
+    fn event(mut p: Ball, t: f64, y: [f64], mut out: [f64]) { out[0] = y[0] }
+    fn on_event(mut p: Ball, i: u64, t: f64, mut y: [f64]) -> bool {
+        p.bounces.push(t)
+        y[0] = 0.0
+        y[1] = -0.8 * y[1]
+        p.bounces.len() < p.limit
+    }
+}
+
+test "a bouncing ball bounces at the right times" {
+    // Falls for sqrt(2 / g), then each flight takes 0.8 times as long as the one before.
+    let fall = (2.0f64 / 9.81).sqrt()
+    for method in ALL {
+        let p = Ball { bounces: [], limit: 100 }
+        let w = Stiff.new(p)
+        let y: Vec<f64> = [1.0, 0.0]
+        let saves = Saves.at([0.1, 0.3, 1.0, 2.0])
+        let o = Options { rtol: 1e-9, atol: 1e-9 }
+        let r = integrate(method, mut p, mut y, 0.0, 2.5, o, mut w, mut saves)
+        assert r.status == .Success
+        assert r.events == p.bounces.len()
+        assert p.bounces.len() == 4
+        let (at, flight) = (fall, 2.0 * 0.8 * fall)
+        for b in p.bounces {
+            assert (b - at).abs() < 1e-7
+            at += flight
+            flight *= 0.8
+        }
+        assert saves.states.len() == 8
+        assert (saves.states[2] - (1.0 - 0.5 * 9.81 * 0.09)).abs() < 1e-7
+        for i in 0u64..4 { assert saves.states[2 * i] >= -1e-7 }
+
+        p = Ball { bounces: [], limit: 2 }
+        y = [1.0, 0.0]
+        r = integrate(method, mut p, mut y, 0.0, 2.5, o, mut w, mut saves)
+        assert r.status == .Stopped
+        assert (r.t - 2.6 * fall).abs() < 1e-7
+    }
+}
+
+/// A drug that leaves the blood at rate 2 and is given at t = 1, 2 and 3, one unit each time.
+@derive(Copy)
+priv struct Doses { given: u64 }
+impl Problem for Doses {
+    fn size(p: Doses) -> u64 { 1 }
+    fn rhs(mut p: Doses, t: f64, y: [f64], mut out: [f64]) { out[0] = -2.0 * y[0] }
+    fn next_stop(p: Doses, t: f64) -> f64 { if t < 3.0 { t.floor() + 1.0 } else { std.f64.INFINITY } }
+    fn on_stop(mut p: Doses, t: f64, mut y: [f64]) {
+        p.given += 1
+        y[0] += 1.0
+    }
+}
+
+test "doses are given exactly on time" {
+    for method in ALL {
+        let p = Doses { given: 0 }
+        let w = Stiff.new(p)
+        let y: Vec<f64> = [1.0]
+        let none = Saves.none()
+        let r = integrate(method, mut p, mut y, 0.0, 3.5, Options { rtol: 1e-8, atol: 1e-10 }, mut w, mut none)
+        assert r.status == .Success
+        assert p.given == 3
+        let exact = (-7.0f64).exp() + (-5.0f64).exp() + (-3.0f64).exp() + (-1.0f64).exp()
+        assert (y[0] - exact).abs() < 1e-6
+    }
+}
+
+/// y' = y^2 leaves every bound at t = 1.
+@derive(Copy)
+priv struct Blowup {}
+impl Problem for Blowup {
+    fn size(p: Blowup) -> u64 { 1 }
+    fn rhs(mut p: Blowup, t: f64, y: [f64], mut out: [f64]) { out[0] = y[0] * y[0] }
+}
+
+test "failures are reported, not hidden" {
+    for method in ALL {
+        let p = Blowup {}
+        let w = Stiff.new(p)
+        let y: Vec<f64> = [1.0]
+        let none = Saves.none()
+        let r = integrate(method, mut p, mut y, 0.0, 2.0, Options {}, mut w, mut none)
+        assert r.status != .Success
+        assert (r.t - 1.0).abs() < 1e-3
+        y = [1.0]
+        assert integrate(method, mut p, mut y, 0.0, 0.9, Options { max_steps: 3 }, mut w, mut none).status == .MaxSteps
+        assert integrate(method, mut p, mut y, 0.0, 0.9, Options { rtol: -1.0 }, mut w, mut none).status == .BadInput
+    }
+}
+
+/// A slow decay from 1, the same decay a million times smaller, and an unstable state that nobody looks at.
+@derive(Copy)
+priv struct Scales {}
+impl Problem for Scales {
+    fn size(p: Scales) -> u64 { 3 }
+    fn rhs(mut p: Scales, t: f64, y: [f64], mut out: [f64]) {
+        out[0] = -y[0]
+        out[1] = -y[1] * y[1] * 1e6
+        out[2] = 30.0 * (100.0 * t).sin()
+    }
+}
+
+test "each state can have its own tolerance, or none" {
+    let floors: Vec<f64> = [1e-7, 1e-13, std.f64.INFINITY]
+    for method in ALL {
+        let p = Scales {}
+        let w = Stiff.new(p)
+        let none = Saves.none()
+        let start: Vec<f64> = [1.0, 1e-6, 0.0]
+        let y = start.clone()
+        let r = integrate(method, mut p, mut y, 0.0, 2.0, Options { rtol: 0.0, atols: floors }, mut w, mut none)
+        assert r.status == .Success
+        assert (y[0] - (-2.0f64).exp()).abs() < 2e-5
+        assert (y[1] - 1e-6 / 3.0).abs() < 2e-11
+        // With the third state in the test there are many more steps.
+        y = start.clone()
+        let all = integrate(method, mut p, mut y, 0.0, 2.0, Options { rtol: 0.0, atol: 1e-7 }, mut w, mut none)
+        assert all.status == .Success
+        assert all.accepted > 2 * r.accepted
+        // One for each state, or none at all.
+        assert integrate(method, mut p, mut y, 0.0, 2.0, Options { atols: floors[0..2] }, mut w, mut none).status == .BadInput
+    }
+}
+
+/// The amplifier's coupling in small: `y0' - y1' = -y0`, `y0 + y1 = 2 cos t`. No row of the mass matrix is empty,
+/// so only its numbers tell that it is singular.
+@derive(Copy)
+priv struct Coupled {}
+impl Problem for Coupled {
+    fn size(p: Coupled) -> u64 { 2 }
+    fn rhs(mut p: Coupled, t: f64, y: [f64], mut out: [f64]) {
+        let tie = y[0] + y[1] - 2.0 * t.cos()
+        out[0] = -y[0] + tie
+        out[1] = y[0] + tie
+    }
+    fn mass(p: Coupled, mut out: [f64]) -> bool {
+        copy(mut out, [1.0, -1.0, -1.0, 1.0])
+        true
+    }
+}
+
+test "a start that breaks the constraints is repaired, and keeps what the model remembers" {
+    // With `d = y0 - y1`: `d' = -y0 = -(d / 2 + cos t)`, so from `d = 1`: `d = -(2 cos t + 4 sin t) / 5 + 7 / 5 exp(-t / 2)`.
+    let (c, s) = (1.0f64.cos(), 1.0f64.sin())
+    let d = -(2.0 * c + 4.0 * s) / 5.0 + 1.4 * (-0.5f64).exp()
+    for method in ALL {
+        let p = Coupled {}
+        let w = Stiff.new(p)
+        // The sum should be 2, not 9.
+        let y: Vec<f64> = [5.0, 4.0]
+        let none = Saves.none()
+        let r = integrate(method, mut p, mut y, 0.0, 1.0, Options { rtol: 1e-8, atol: 1e-8 }, mut w, mut none)
+        if !is_one_of(method, FOR_DAES) {
+            assert r.status == .NotForDaes
+            continue
+        }
+        assert r.status == .Success
+        assert (y[0] + y[1] - 2.0 * c).abs() < 1e-7
+        assert (y[0] - y[1] - d).abs() < 2e-6
+    }
+}
+
+/// Van der Pol's oscillator, `mu = 100`. The model gives its Jacobian, or lets the solver take differences.
+@derive(Copy)
+priv struct Oscillator { exact: bool }
+impl Problem for Oscillator {
+    fn size(p: Oscillator) -> u64 { 2 }
+    fn rhs(mut p: Oscillator, t: f64, y: [f64], mut out: [f64]) {
+        out[0] = y[1]
+        out[1] = 100.0 * (1.0 - y[0] * y[0]) * y[1] - y[0]
+    }
+    fn jacobian(mut p: Oscillator, t: f64, y: [f64], mut out: [f64]) -> bool {
+        if !p.exact { return false }
+        out[0] = 0.0
+        out[1] = -200.0 * y[0] * y[1] - 1.0
+        out[2] = 1.0
+        out[3] = 100.0 * (1.0 - y[0] * y[0])
+        true
+    }
+}
+
+test "a kept Jacobian saves Jacobians and gives the same answer" {
+    let methods: Vec<Method> = [.Bdf, .TrBdf2, .Kvaerno3, .Kvaerno4, .Kvaerno5, .KenCarp4, .KenCarp5]
+    for method in methods {
+        for exact in [false, true] {
+            let jacobians = Vec.new<u64>()
+            let ends = Vec.new<f64>()
+            for keep in [Option.Some(0u64), .Some(50), .None] {
+                let p = Oscillator { exact }
+                let y: Vec<f64> = [2.0, 0.0]
+                let r = integrate(method, mut p, mut y, 0.0, 100.0, Options { rtol: 1e-7, atol: 1e-9, keep_jacobian: keep }, mut Stiff.new(p), mut Saves.none())
+                assert r.status == .Success
+                assert r.jacobians <= r.factorisations
+                jacobians.push(r.jacobians)
+                ends.push(y[0])
+            }
+            // Kvaerno3 takes thousands of steps here and saves almost none: rounding decides which of the two needs more.
+            assert jacobians[1] < jacobians[0] || method == .Kvaerno3 && jacobians[1] < jacobians[0] * 5 / 4
+            // This Jacobian is cheap, so by default it is not kept.
+            assert jacobians[2] == jacobians[0]
+            for end in ends { assert (end - ends[0]).abs() < 1e-4 }
+        }
+    }
+}
+
+/// 12 states that all read each other, so that differences take 12 evaluations.
+@derive(Copy)
+priv struct Crowd {}
+impl Problem for Crowd {
+    fn size(p: Crowd) -> u64 { 12 }
+    fn rhs(mut p: Crowd, t: f64, y: [f64], mut out: [f64]) {
+        let sum = 0.0f64
+        for v in y { sum += v }
+        for i in 0u64..12 { out[i] = sum / 12.0 - (1.0 + 100.0 * i.to_f64()) * y[i] * y[i] }
+    }
+}
+
+test "a Jacobian that takes many evaluations is kept by default" {
+    let methods: Vec<Method> = [.Bdf, .KenCarp4]
+    for method in methods {
+        let evals = Vec.new<u64>()
+        for keep in [Option.Some(0u64), .Some(50), .None] {
+            let y = Vec.filled(12, 1.0f64)
+            let r = integrate(method, mut Crowd {}, mut y, 0.0, 10.0, Options { rtol: 1e-6, atol: 1e-9, keep_jacobian: keep }, mut Stiff.new(Crowd {}), mut Saves.none())
+            assert r.status == .Success
+            evals.push(r.evals)
+        }
+        assert evals[2] == evals[1]
+        assert evals[2] < evals[0]
+    }
+}

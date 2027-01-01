@@ -1,0 +1,203 @@
+/// The C ABI: `bde_solve` integrates a model whose functions are C function pointers.
+namespace bde_capi
+
+/// Calls the C function at address `f`. A C function that puts numbers in `out` has the form
+/// `void f(double t, const double *y, size_t n, double *out, size_t m, void *ctx)`.
+shareable extern service Callback {
+    @indirect fn fill(f: u64, t: f64, y: [f64], mut out: [f64], ctx: Option<std.ffi.MutPtr<()>>)
+    /// The form of SymEngine's functions: `void f(double *out, const double *x, void *data)`.
+    @indirect fn packed(f: u64, @ptr mut out: [f64], @ptr x: [f64], data: u64)
+    /// `int32_t f(uint64_t i, double t, double *y, size_t n, void *ctx)`.
+    @indirect fn answer(f: u64, i: u64, t: f64, mut y: [f64], ctx: Option<std.ffi.MutPtr<()>>) -> i32
+}
+
+/// What the solver has to know about a model made of C functions. `solve` calls the functions themselves.
+struct Model {
+    n: u64
+    pattern: bde.Pattern
+    /// In the order of the pattern. Empty: the identity.
+    mass: Vec<f64>
+    /// For each event function: positive if only going up counts, negative if only going down, 0 for both.
+    ways: Vec<i32>
+    /// As in `bde.Problem.event_reads`.
+    event_reads: bde.Pattern
+    /// `f` does not depend on `t`.
+    still: bool
+    /// The instants where the solver stops to change the state, in the direction of the solve, and how many it has passed.
+    stops: Vec<f64>
+    given: u64
+    /// For sensitivities: the size of the parameters for each column, and where df/dp has entries.
+    parameters: Vec<f64>
+    by_p: bde.Pattern
+    /// For Rosenbrock methods too: where the second derivatives have entries, by the states and by the parameters.
+    curve: bde.Pattern
+    curve_by_p: bde.Pattern
+    /// As in `bde.Problem.work`.
+    work: Option<f64>
+    /// How many switches it has. None: it may change in other ways too, for its functions belong to the caller.
+    switches: Option<u64>
+}
+
+fn none() -> bde.Pattern { bde.Pattern { starts: [], rows: [] } }
+
+/// No events, no stops and no mass matrix.
+fn Model.plain(n: u64, starts: [u64], rows: [u64]) -> Model {
+    Model { n, pattern: bde.Pattern { starts: starts.to_vec(), rows: rows.to_vec() }, mass: [], ways: [], event_reads: none(), still: false, stops: [], given: 0, parameters: [], by_p: none(), curve: none(), curve_by_p: none(), work: .None, switches: .None }
+}
+
+impl bde.Problem for Model {
+    fn size(p: Model) -> u64 { p.n }
+    fn outside() -> bool { true }
+    fn rhs(mut p: Model, t: f64, y: [f64], mut out: [f64]) {}
+    fn pattern(p: Model) -> bde.Pattern { p.pattern.clone() }
+    fn mass(p: Model, mut out: [f64]) -> bool {
+        for i in 0..p.mass.len() { out[i] = p.mass[i] }
+        p.mass.len() > 0
+    }
+    fn autonomous(p: Model) -> bool { p.still }
+    fn events(p: Model) -> u64 { p.ways.len() }
+    fn event_reads(p: Model) -> bde.Pattern { p.event_reads.clone() }
+    fn crossing(p: Model, i: u64) -> bde.Crossing { if p.ways[i] > 0 { .Up } else if p.ways[i] < 0 { .Down } else { .Both } }
+    fn next_stop(p: Model, t: f64) -> f64 { if p.given < p.stops.len() { p.stops[p.given] } else { std.f64.INFINITY } }
+    /// `Ask.OnStop` changes the state, one stop at a time.
+    fn on_stop(mut p: Model, t: f64, mut y: [f64]) { p.given += 1 }
+    fn parameters(p: Model) -> u64 { p.parameters.len() }
+    fn parameter(p: Model, j: u64) -> f64 { p.parameters[j] }
+    fn parameter_pattern(p: Model) -> bde.Pattern { p.by_p.clone() }
+    fn curve_pattern(p: Model) -> bde.Pattern { p.curve.clone() }
+    fn curve_parameter_pattern(p: Model) -> bde.Pattern { p.curve_by_p.clone() }
+    fn work(p: Model) -> Option<f64> { p.work }
+    fn memory_size(p: Model) -> Option<u64> { p.switches }
+}
+
+/// `keep_jacobian` as Python gives it: below 0, the solver decides.
+fn kept(steps: i64) -> Option<u64> { if steps < 0 { .None } else { .Some(steps.to_u64()) } }
+
+/// Who solves the linear systems of BDF, as Python gives it: 1 for LU, 2 for GMRES, otherwise the solver decides.
+fn linear_of(which: i32) -> bde.LinearSolver { if which == 1 { .Lu } else if which == 2 { .Gmres } else { .Auto } }
+
+/// How many numbers `counters` has for each solve.
+const COUNTERS: u64 = 9
+
+fn stiff_method(name: [u8]) -> Option<bde.Method> {
+    let text = try { std.text.from_utf8_slice(name)? } catch { std.Malformed { .. } => return .None }
+    bde.Method.named(text)
+}
+
+/// Integrates `y` in place from `t0` to `t1`. Returns 0 on success, or 1 + the index of the `bde.Status`. After a 0,
+/// `bde_last_trap_code()` must also be 0: a trap returns zero.
+///
+/// `method` is a name as in `Method.named`; the explicit ones do not use the Jacobian and its pattern. The functions are
+/// described at `Callback`. `f` puts the derivative in `out`, `jac` the entries of the Jacobian in the order of the
+/// pattern, and `event` the event functions; `on_event` may change `y`, and ends the solve if it returns 0. It is also
+/// called at each of `stops`, with the number of event functions plus that of the stop, and cannot end the solve there.
+/// `starts` and `rows` are the pattern by columns; empty: every entry. `mass`, `ways` and `stops` are as in `Model`.
+/// `atols` is empty, or has a tolerance for each state instead of `atol`. `max_order` is for BDF, from 1 to 6. `keep_jacobian` is as in `kept`. `before` is not
+/// 0: a state saved at the instant of an event is the one before it.
+///
+/// `linear` is as in `linear_of`, and `library` as in `Library.new`.
+///
+/// `states` gets the state at each of `times`, `end` the time that `y` belongs to, and `counters` the number of
+/// evaluations, accepted steps, rejected steps, Jacobians, factorisations and saved states, and behind two that stay as they are, of products by the
+/// Jacobian.
+@export("bde_solve")
+pub fn solve(
+    method: [u8],
+    f: std.ffi.CFn<fn(f64, [f64], mut [f64], Option<std.ffi.MutPtr<()>>)>,
+    jac: u64,
+    event: u64,
+    on_event: u64,
+    ctx: Option<std.ffi.MutPtr<()>>,
+    starts: [u64],
+    rows: [u64],
+    mass: [f64],
+    ways: [i32],
+    stops: [f64],
+    mut y: [f64],
+    t0: f64,
+    t1: f64,
+    rtol: f64,
+    atol: f64,
+    atols: [f64],
+    h_max: f64,
+    max_steps: u64,
+    max_order: u64,
+    keep_jacobian: i64,
+    before: i32,
+    linear: i32,
+    library: [u64],
+    times: [f64],
+    mut states: [f64],
+    mut end: [f64],
+    mut counters: [u64],
+) -> i32 {
+    let o = bde.Options { rtol, atol, atols, h_max, max_steps, max_order, keep_jacobian: kept(keep_jacobian), linear: linear_of(linear), before: before != 0 }
+    let r = bde.Report { status: .BadInput, t: t0 }
+    let rhs = std.ffi.CFn.raw(f)
+    provide { std.Unsafe } {
+        provide { Callback, Lapack } {
+            if stiff_method(method) is .Some(stiff) {
+                let n = y.len()
+                // An explicit method needs no Jacobian here, so no pattern either.
+                let pattern = if stiff.is_explicit() && mass.len() == 0 { bde.Pattern { starts: Vec.filled(n + 1, 0u64), rows: [] } } else if starts.len() == 0 { bde.Pattern.full(n) } else { bde.Pattern { starts: starts.to_vec(), rows: rows.to_vec() } }
+                let model = Model.plain(n, [], [])
+                model.pattern = move pattern
+                model.mass = mass.to_vec()
+                model.ways = ways.to_vec()
+                model.stops = stops.to_vec()
+                let next = ways.len()
+                let w = bde.Stiff.new(model)
+                let dense = Library.new(library)
+                w.linear.large = dense.large
+                let saves = bde.Saves.at(times)
+                r = bde.integrate_outside(stiff, mut model, { move what, t, u, out =>
+                    match what {
+                        .Rhs => Callback.fill(rhs, t, u, mut out, ctx)
+                        .Jacobian => {
+                            if jac == 0 { return false }
+                            Callback.fill(jac, t, u, mut out, ctx)
+                        }
+                        .Event => Callback.fill(event, t, u, mut out, ctx)
+                        .TimeSlope | .OnSide(_, _) | .ByParameters | .Curve | .CurveByParameters | .EventSlope(_) | .StopSlope | .AfterEvent(_) | .AfterStop | .BackEvent(_) | .BackStop(_) | .Memory | .Recall => { return false }
+                        .OnStop => {
+                            next += 1
+                            return Callback.answer(on_event, next - 1, t, mut out, ctx) != 0
+                        }
+                        .Dense(work) => { return dense.answer(work, u, mut out) }
+                        .OnEvent(i) => { return Callback.answer(on_event, i, t, mut out, ctx) != 0 }
+                    }
+                    true
+                }, mut y, t0, t1, o, mut w, mut saves)
+                for i in 0..saves.states.len() { states[i] = saves.states[i] }
+                counters[5] = saves.states.len() / std.num.max(n, 1)
+            }
+        }
+    }
+    tell(r, mut end, mut counters)
+}
+
+/// The numbers and the code that `solve` describes.
+fn tell(r: bde.Report, mut end: [f64], mut counters: [u64]) -> i32 {
+    end[0] = r.t
+    counters[0] = r.evals
+    counters[1] = r.accepted
+    counters[2] = r.rejected
+    counters[3] = r.jacobians
+    counters[4] = r.factorisations
+    counters[8] = r.products
+    match r.status {
+        .Success => 0
+        .MaxSteps => 2
+        .StepTooSmall => 3
+        .NonFinite => 4
+        .BadInput => 5
+        .NoErrorEstimate => 6
+        .Singular => 7
+        .Stopped => 8
+        .NotForDaes => 9
+        .Inconsistent => 10
+        .NoSensitivities => 11
+        .NoDerivative => 12
+        .TapeFull => 13
+    }
+}

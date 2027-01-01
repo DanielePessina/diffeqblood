@@ -1,0 +1,166 @@
+# Writes bde/dirk_tableaus.blood from the coefficients in OrdinaryDiffEq.jl (MIT licence) and, for
+# Kvaerno4, Diffrax (Apache-2.0 licence).
+# Usage: julia tools/gen_dirk.jl > bde/dirk_tableaus.blood
+using Downloads, LinearAlgebra
+
+const COMMIT = "a25f57155c2017933affe9c13e2896fe4f464030"
+const BASE = "https://raw.githubusercontent.com/SciML/OrdinaryDiffEq.jl/$COMMIT/lib/OrdinaryDiffEqSDIRK/src/"
+const CompiledFloats = Union{Float32, Float64}
+# The source chooses tables by the type of a method. Here they are called by name, so those lines go.
+struct Hairer4 end
+struct Hairer42 end
+struct Cash4 end
+function load(path)
+    text = read(Downloads.download(BASE * path), String)
+    include_string(Main, replace(text, r"^ESDIRKIMEXTableau\(.*\) =.*$"m => ""))
+end
+load("sdirk_tableaus.jl")
+load("imex_tableaus.jl")
+
+# Kvaerno has two methods of this shape, each with its own gamma: one goes on from stage 4, the other from
+# stage 5. OrdinaryDiffEq.jl goes on from stage 5 with the gamma for stage 4, which is not L-stable. These
+# are the formulas of diffrax/_solver/kvaerno4.py at commit e950aa2cf1974c02816c1542f20beabf7cca496b.
+function kvaerno4(T, _)
+    g = 0.5728160625
+    p(v...) = evalpoly(g, reverse(v))
+    A = zeros(T, 5, 5)
+    A[2, 1:2] = [g, g]
+    A[3, 1:3] = [p(144, -180, 81, -15, 1) * g / p(12, -6, 1)^2, p(-36, 39, -15, 2) * g / p(12, -6, 1)^2, g]
+    A[4, 1:4] = [
+        p(-144, 396, -330, 117, -18, 1) / (12g^2 * p(12, -9, 2)), p(72, -126, 69, -15, 1) / (12g^2 * p(3, -1)),
+        p(-6, 6, -1) * p(12, -6, 1)^2 / (12g^2 * p(12, -9, 2) * p(3, -1)), g,
+    ]
+    A[5, :] = [
+        p(288, -312, 120, -18, 1) / (48g^2 * p(12, -9, 2)), p(24, -12, 1) / (48g^2 * p(3, -1)),
+        -p(12, -6, 1)^3 / (48g^2 * p(3, -1) * p(12, -9, 2) * p(6, -6, 1)), p(-24, 36, -12, 1) / p(24, -24, 4), g,
+    ]
+    c = [0; 2g; sum(A[3, :]); 1; 1]
+    (Ai = A, bi = A[5, :], c = c, btilde = A[5, :] - A[4, :], s = 5, explicit_first_stage = true, stiffly_accurate = true)
+end
+
+methods = [
+    ("TrBdf2", 2, 3, "Bank and others 1985; Hosea and Shampine, Applied Numerical Mathematics 20 (1996), 21; 3 stages", TRBDF2ESDIRKIMEXTableau),
+    ("Kvaerno3", 3, 2, "Kvaerno, BIT 44 (2004), 489; 4 stages", Kvaerno3ESDIRKIMEXTableau),
+    ("Kvaerno4", 4, 3, "Kvaerno 2004, 5 stages", kvaerno4),
+    ("Kvaerno5", 5, 4, "Kvaerno 2004, 7 stages", Kvaerno5ESDIRKIMEXTableau),
+    ("KenCarp4", 4, 3, "Kennedy and Carpenter, Applied Numerical Mathematics 44 (2003), 139; the implicit part, 6 stages", KenCarp4ESDIRKIMEXTableau),
+    ("KenCarp5", 5, 4, "Kennedy and Carpenter 2003, the implicit part, 8 stages", KenCarp5ESDIRKIMEXTableau),
+]
+
+# How far weights `b` are from order `p`, over all rooted trees (Hairer, Norsett and Wanner, Solving
+# Ordinary Differential Equations I, section II.2).
+function order_defect(A, b, c, p)
+    trees = [
+        (1, c .^ 0, 1), (2, c, 2), (3, c .^ 2, 3), (3, A * c, 6),
+        (4, c .^ 3, 4), (4, c .* (A * c), 8), (4, A * c .^ 2, 12), (4, A * A * c, 24),
+        (5, c .^ 4, 5), (5, c .^ 2 .* (A * c), 10), (5, c .* (A * c .^ 2), 15), (5, c .* (A * A * c), 30),
+        (5, (A * c) .^ 2, 20), (5, A * c .^ 3, 20), (5, A * (c .* (A * c)), 40), (5, A * A * c .^ 2, 60), (5, A * A * A * c, 120),
+    ]
+    maximum(abs(dot(b, v) - 1 / d) for (q, v, d) in trees if q <= p)
+end
+
+# Weights that guess the slope of each stage from those before it: the latest one at the same time if there is
+# one, else the smallest weights that are exact for a slope that is a quadratic in time, or simpler for the
+# first stages. On the Brusselator this takes fewer rounds of Newton's method than the guesses in the source.
+function guesses(c)
+    s = length(c)
+    G = zeros(s, s)
+    for i in 2:s
+        same = findlast(j -> abs(c[j] - c[i]) < 1e-9, 1:i-1)
+        if same !== nothing
+            G[i, same] = 1
+        else
+            powers = 0:min(2, i - 2)
+            G[i, 1:i-1] = pinv([c[j]^q for q in powers, j in 1:i-1]) * [c[i]^q for q in powers]
+        end
+    end
+    G
+end
+
+# Weights `m` such that the cubic through the ends of a step plus `x^2 (1 - x)^2 h sum m_j k_j` is off by h^5
+# and not by h^4. The state in the middle, `y + h sum d_j k_j`, has to satisfy the order conditions for a step of h / 2.
+# Of all such `d` this takes the smallest; `nothing` if there is none.
+function middle(A, b, c, order)
+    s = length(b)
+    order < 4 && return nothing
+    rows = [c .^ 0, c, c .^ 2, A * c, c .^ 3, c .* (A * c), A * c .^ 2, A * A * c]
+    right = [1/2, 1/8, 1/24, 1/48, 1/64, 1/128, 1/192, 1/384]
+    left = reduce(vcat, transpose.(rows))
+    d = pinv(left, rtol = 1e-9) * right
+    maximum(abs, left * d - right) < 1e-9 || return nothing
+    d[abs.(d) .< 1e-12] .= 0
+    cubic = b / 2
+    cubic[1] += 1/8
+    cubic[s] -= 1/8
+    16 * (d - cubic)
+end
+
+list(v) = "[" * join((repr(Float64(x) + 0.0) for x in v), ", ") * "]"
+rows(M) = [M[i, j] for i in axes(M, 1) for j in axes(M, 2)]
+
+println("""
+/// Diagonally implicit Runge-Kutta methods as data. Generated by `tools/gen_dirk.jl`; do not edit.
+///
+/// The coefficients come from OrdinaryDiffEq.jl (MIT licence, SciML), and those of Kvaerno4 from Diffrax
+/// (Apache-2.0 licence, P. Kidger). The generator checks the order conditions of both solutions of each
+/// method, and that a step removes a component that is infinitely stiff.
+namespace bde
+
+/// An ESDIRK method: `M k_i = f(t + c_i h, y + h sum a_ij k_j)`, where `k_0` is the slope at the start of
+/// the step, all other stages have `a_ii = gamma`, and the last stage is the new state.
+pub trait Dirk {
+    fn stages() -> u64;
+    fn order() -> u64;
+    /// Order of the solution that the error estimate compares with.
+    fn embedded_order() -> u64;
+    fn gamma() -> f64;
+    /// `a_ij` with all its zeros, by rows.
+    fn a(i: u64) -> f64;
+    /// The error estimate is `h sum e_i k_i`.
+    fn e(i: u64) -> f64;
+    /// Where in the step each stage is evaluated. It can lie a little outside the step.
+    fn at(i: u64) -> f64;
+    /// Newton's method for `k_i` starts from `sum guess_ij k_j`.
+    fn guess(i: u64) -> f64;
+    /// Between steps, `x^2 (1 - x)^2 h sum middle_i k_i` is added to the cubic.
+    fn middle(i: u64) -> f64;
+    /// At which power of `h` the error between steps falls.
+    fn dense_order() -> u64;
+}""")
+for (name, order, low, about, make) in methods
+    t = make(Float64, Float64)
+    A, b, c, s = t.Ai, t.bi, t.c, t.s
+    gamma = A[s, s]
+    # The source gives the estimate of TR-BDF2 with the other sign.
+    e = name == "TrBdf2" ? -t.btilde : t.btilde
+    @assert t.explicit_first_stage && t.stiffly_accurate && A[s, :] == b && all(A[i, i] == gamma for i in 2:s)
+    @assert maximum(abs, A * ones(s) - c) < 1e-9 name
+    @assert order_defect(A, b, c, order) < 1e-9 name
+    @assert order_defect(A, b - e, c, low) < 1e-9 name
+    # What an infinitely stiff component keeps after a step: nothing.
+    @assert abs((A[2:s, 2:s] \ A[2:s, 1])[end]) < 1e-8 name
+    m = middle(A, b, c, order)
+    up = uppercase(name)
+    println()
+    for (p, v) in [("A", rows(A)), ("E", e), ("AT", c), ("GUESS", rows(guesses(c))), ("MIDDLE", something(m, zeros(s)))]
+        println("priv const $(up)_$p: [f64; $(length(v))] = ", list(v))
+    end
+    println("""
+
+/// $about.
+@derive(Copy)
+pub struct $name {}
+
+impl Dirk for $name {
+    @inline(always) fn stages() -> u64 { $s }
+    @inline(always) fn order() -> u64 { $order }
+    @inline(always) fn embedded_order() -> u64 { $low }
+    @inline(always) fn gamma() -> f64 { $(repr(gamma)) }
+    @inline(always) fn a(i: u64) -> f64 { $(up)_A[i] }
+    @inline(always) fn e(i: u64) -> f64 { $(up)_E[i] }
+    @inline(always) fn at(i: u64) -> f64 { $(up)_AT[i] }
+    @inline(always) fn guess(i: u64) -> f64 { $(up)_GUESS[i] }
+    @inline(always) fn middle(i: u64) -> f64 { $(up)_MIDDLE[i] }
+    @inline(always) fn dense_order() -> u64 { $(min(order, m === nothing ? 4 : 5)) }
+}""")
+end

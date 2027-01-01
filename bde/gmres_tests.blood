@@ -1,0 +1,385 @@
+namespace bde
+
+/// Heat that spreads around a ring of points: `y[i]' = spread (y[i - 1] - 2 y[i] + y[i + 1])`. A wave of the start fades without changing its shape.
+@derive(Copy)
+priv struct Ring {
+    spread: f64
+    n: u64 = 200
+    /// Where `y[0]` has fallen to this, one is added to all states.
+    level: Option<f64> = .None
+    /// What the model says about the work of its `f`.
+    work: Option<f64> = .None
+    /// The last point has no rate, but is the mean of its neighbours.
+    bound: bool = false
+    parameters: u64 = 0
+}
+
+priv fn Ring.wave(p: Ring, k: u64, i: u64) -> f64 { (std.f64.TAU * (k * i).to_f64() / p.n.to_f64()).cos() }
+/// How fast wave `k` fades.
+priv fn Ring.fades(p: Ring, k: u64) -> f64 { p.spread * (2.0 - 2.0 * p.wave(k, 1)) }
+
+priv const WAVES: [u64; 7] = [1, 2, 3, 5, 8, 20, 77]
+
+/// One and a few waves, after a time `t`.
+priv fn Ring.exact(p: Ring, t: f64) -> Vec<f64> {
+    let out = Vec.filled(p.n, 1.0f64)
+    for i in 0..p.n { for k in WAVES { out[i] += p.wave(k, i) * (-p.fades(k) * t).exp() } }
+    out
+}
+
+impl Problem for Ring {
+    fn size(p: Ring) -> u64 { p.n }
+    fn rhs(mut p: Ring, t: f64, y: [f64], mut out: [f64]) {
+        let n = p.n
+        for i in 0..n { out[i] = p.spread * (y[(i + n - 1) % n] - 2.0 * y[i] + y[(i + 1) % n]) }
+    }
+    fn work(p: Ring) -> Option<f64> { p.work }
+    fn pattern(p: Ring) -> Pattern {
+        let n = p.n
+        let starts: Vec<u64> = [0]
+        let rows: Vec<u64> = []
+        for j in 0..n {
+            let near: Vec<u64> = [(j + n - 1) % n, j, (j + 1) % n]
+            near.sort()
+            for i in near { rows.push(i) }
+            starts.push(rows.len())
+        }
+        Pattern { starts, rows }
+    }
+    fn jacobian(mut p: Ring, t: f64, y: [f64], mut out: [f64]) -> bool {
+        let a = p.pattern()
+        for j in 0..p.n { for e in a.starts[j]..a.starts[j + 1] { out[e] = if a.rows[e] == j { -2.0 * p.spread } else { p.spread } } }
+        true
+    }
+    fn mass(p: Ring, mut out: [f64]) -> bool {
+        let a = p.pattern()
+        for j in 0..p.n { for e in a.starts[j]..a.starts[j + 1] { out[e] = if a.rows[e] == j && j + 1 < p.n { 1.0 } else { 0.0 } } }
+        p.bound
+    }
+    fn events(p: Ring) -> u64 { if p.level.is_some() { 1 } else { 0 } }
+    fn event(mut p: Ring, t: f64, y: [f64], mut out: [f64]) { out[0] = y[0] - (p.level ?? 0.0) }
+    fn crossing(p: Ring, i: u64) -> Crossing { .Down }
+    fn on_event(mut p: Ring, i: u64, t: f64, mut y: [f64]) -> bool {
+        for k in 0..p.n { y[k] += 1.0 }
+        true
+    }
+    fn parameters(p: Ring) -> u64 { p.parameters }
+    fn parameter_pattern(p: Ring) -> Pattern {
+        let rows: Vec<u64> = []
+        for i in 0..p.n { rows.push(i) }
+        Pattern { starts: [0, p.n], rows }
+    }
+    fn by_parameters(mut p: Ring, t: f64, y: [f64], mut out: [f64]) -> bool {
+        p.rhs(t, y, mut out)
+        for i in 0..p.n { out[i] /= p.spread }
+        true
+    }
+}
+
+/// Solves from 0 to `t1` with BDF.
+priv fn solve_ring(mut p: Ring, mut y: [f64], t1: f64, linear: LinearSolver, mut saves: Saves) -> Report {
+    let w = Stiff.new(p)
+    let r = bdf(mut p, never, mut y, 0.0, t1, Options { rtol: 1e-9, atol: 1e-11, linear }, mut w, mut saves)
+    assert(r.status == .Success)
+    r
+}
+
+priv fn furthest(a: [f64], b: [f64]) -> f64 {
+    assert(a.len() == b.len())
+    let most = 0.0f64
+    for i in 0..a.len() { most = larger(most, (a[i] - b[i]).abs()) }
+    most
+}
+
+/// For products by the Jacobian, which never call the model.
+priv fn no_model(y: [f64], mut out: [f64]) { assert(false) }
+priv fn by_jac(y: [f64]) -> Near from { y } { Near { used: false, y, f: y } }
+
+/// Numbers between 0.1 and 1 that look random.
+@overflow(wrap)
+priv fn next_number(mut state: u64) -> f64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    0.1 + 0.9 * (state >> 33).to_f64() / 2147483648.0
+}
+priv fn numbers(mut state: u64, n: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for _ in 0..n { out.push(next_number(mut state)) }
+    out
+}
+
+test "GMRES solves a system, and says when it cannot" {
+    let p = Ring { spread: 1.0 }
+    let l = Linear.new(p)
+    let y = Vec.filled(p.n, 0.0f64)
+    l.differentiate(mut p, never, 0.0, y, y, Options {})
+    let g = Gmres.new()
+    g.fit(p.n)
+    g.renew(l)
+    // No two rows are alike, and the errors allowed differ.
+    let (b, per) = (y.clone(), y.clone())
+    for i in 0..p.n {
+        b[i] = i.to_f64().sin()
+        per[i] = 1.0 + (i % 7).to_f64()
+    }
+    let x = b.clone()
+    assert(g.solve(by_jac(y), no_model, 0.4, mut x, per, 1e-12))
+    // I / c - J times the solution is `b` again.
+    assert(l.factor(never, 1.0 / 0.4))
+    let left = y.clone()
+    l.residual(x, b, mut left)
+    assert(furthest(left, y) < 1e-10)
+    // Heat goes one point further with each product: too few to reach all points.
+    let one = y.clone()
+    one[0] = 1.0
+    assert(!g.solve(by_jac(y), no_model, 1e6, mut one, per, 1e-12))
+    // Without a right side there is nothing to do.
+    let nothing = y.clone()
+    assert(g.solve(by_jac(y), no_model, 0.4, mut nothing, per, 1e-12))
+    assert(nothing == y)
+}
+
+test "a solution of GMRES is as good as it says" {
+    let state: u64 = 1
+    // Heat that hardly spreads, and up to more than single precision can hold. States in units that are up to 60 powers of ten apart, or errors
+    // allowed that are up to 10 apart, in a model that does not know of them.
+    for (units, errors) in [(0.0f64, 0.0f64), (30.0, 0.0), (0.0, 1.0), (0.0, 5.0)] {
+        let (unit, per) = (numbers(mut state, 200), numbers(mut state, 200))
+        for i in 0..200 {
+            unit[i] = 10.0f64.pow(units * (2.0 * unit[i] - 1.1))
+            per[i] = 1.0 / (unit[i] * 10.0f64.pow(errors * (2.0 * per[i] - 1.1)))
+        }
+        for spread in [1e-30f64, 1e-6, 1.0, 1e2, 1e10, 1e25] {
+            let p = Ring { spread }
+            let l = Linear.new(p)
+            l.differentiate(mut p, never, 0.0, unit, unit, Options {})
+            for j in 0..p.n { for e in l.model.starts[j]..l.model.starts[j + 1] { l.jac[e] *= unit[l.model.rows[e]] / unit[j] } }
+            let g = Gmres.new()
+            g.fit(p.n)
+            g.renew(l)
+            let c = 0.4
+            let _ = l.factor(never, 1.0 / c)
+            let b = unit.clone()
+            for i in 0..p.n { b[i] = i.to_f64().sin() / (c * per[i]) }
+            for enough in [1e-1f64, 1e-3, 1e-5, 1e-7, 1e-12] {
+                let x = b.clone()
+                let good = g.solve(by_jac(b), no_model, c, mut x, per, enough)
+                // What is really left, and the rounding of finding that out.
+                let left = b.clone()
+                l.residual(x, b, mut left)
+                let most = 0.0f64
+                for i in 0..p.n { most = most.max((x[i] * per[i]).abs()) }
+                assert(!good || c * rms(left, per) <= 1.01 * enough + 1e-14 * most * (1.0 + c * spread))
+                // The units of the states change nothing, and a tight tolerance is reached too.
+                assert(good || spread > 1.0 || errors > 1.0)
+            }
+        }
+    }
+}
+
+/// Full random matrices whose numbers above the diagonal are up to 100 times larger. Their directions are soon no longer perpendicular in single
+/// precision, and then what GMRES says about its solution is wrong, or it finds none.
+test "a matrix far from normal does not mislead GMRES" {
+    let state: u64 = 1
+    let solved: u64 = 0
+    for _ in 0..2000 {
+        let n = 3 + (20.0 * next_number(mut state)).to_u64()
+        let g = Gmres.new()
+        g.fit(n)
+        for e in 0..n * n {
+            let v = next_number(mut state) - 0.5
+            if e % n < e / n { v *= 10.0f64.pow(2.0 * next_number(mut state)) }
+            g.full.push(v / n.to_f64().sqrt())
+        }
+        let b = numbers(mut state, n)
+        for i in 0..n { b[i] = 100.0 * (b[i] - 0.5) }
+        let x = b.clone()
+        let per = Vec.filled(n, 1.0f64)
+        if g.solve(by_jac(b), no_model, 1.0, mut x, per, 0.01) {
+            let left = b.clone()
+            full_times(g.full, x, per, mut left)
+            for i in 0..n { left[i] += b[i] - x[i] }
+            assert(rms(left, per) <= 1.01 * 0.01)
+            solved += 1
+        }
+    }
+    assert(solved > 1980)
+}
+
+/// The numbers in `full`, column after column, times `x`, and each row times its number in `by`.
+priv fn plain_times(full: [f64], x: [f64], by: [f64]) -> Vec<f64> {
+    let n = x.len()
+    let out = Vec.filled(n, 0.0f64)
+    for j in 0..n { for i in 0..n { out[i] += by[i] * full[j * n + i] * x[j] } }
+    out
+}
+
+test "products by rows of any length, and by a full matrix" {
+    let state: u64 = 1
+    let n: u64 = 40
+    // Row `i` has about `i` entries, some have none.
+    let full = numbers(mut state, n * n)
+    let (starts, rows): (Vec<u64>, Vec<u64>) = ([0], [])
+    let values: Vec<f64> = []
+    for j in 0..n {
+        for i in 0..n {
+            if j < i && i != 7 {
+                rows.push(i)
+                values.push(full[j * n + i])
+            } else { full[j * n + i] = 0.0 }
+        }
+        starts.push(rows.len())
+    }
+    let a = ByRows.new(n, Pattern { starts, rows })
+    for e in 0..values.len() { a.values[e] = values[a.from[e].to_u64()] }
+    let (x, by) = (numbers(mut state, n), numbers(mut state, n))
+    let out = Vec.filled(n, std.f64.NAN)
+    a.times(x, by, mut out)
+    assert(furthest(out, plain_times(full, x, by)) < 1e-13)
+    for m in [1u64, 4, 7, 30] {
+        full = numbers(mut state, m * m)
+        full_times(full, x[0..m], by[0..m], mut out[0..m])
+        assert(furthest(out[0..m], plain_times(full, x[0..m], by[0..m])) < 1e-13)
+    }
+}
+
+test "an exact solution without factors" {
+    let p = Ring { spread: 20.0 }
+    let (times, exact): (Vec<f64>, Vec<f64>) = ([], [])
+    for i in 0..21 {
+        times.push(i.to_f64() / 10.0)
+        for v in p.exact(i.to_f64() / 10.0) { exact.push(v) }
+    }
+    for linear in [LinearSolver.Gmres, LinearSolver.Lu] {
+        let y = p.exact(0.0)
+        let saves = Saves.at(times)
+        let r = solve_ring(mut p, mut y, 2.0, linear, mut saves)
+        assert(furthest(saves.states, exact) < 1e-6)
+        let by_gmres = linear == .Gmres
+        assert((r.factorisations == 0) == by_gmres && (r.products > 0) == by_gmres)
+    }
+}
+
+test "LU takes over when a system is too stiff for GMRES" {
+    // The LU of a ring costs little, and the steps soon become so long that GMRES needs many directions.
+    for work in [Option<f64>.None, .Some(600.0)] {
+        let p = Ring { spread: 1e5, work }
+        let y = p.exact(0.0)
+        let r = solve_ring(mut p, mut y, 0.02, .Auto, mut Saves.none())
+        assert(r.products > 0 && r.factorisations > 0 && r.jacobians > 0)
+        assert(furthest(y, p.exact(0.02)) < 1e-6)
+        // The accounts count operations, so a second solve is the same to the last digit, also with memory that was used before.
+        let w = Stiff.new(p)
+        for _ in 0..2 {
+            let again = p.exact(0.0)
+            let second = bdf(mut p, never, mut again, 0.0, 0.02, Options { rtol: 1e-9, atol: 1e-11 }, mut w, mut Saves.none())
+            assert(again == y && second.products == r.products && second.factorisations == r.factorisations)
+        }
+    }
+}
+
+test "GMRES alone takes shorter steps where it gives up" {
+    let p = Ring { spread: 1e5 }
+    let y = p.exact(0.0)
+    let r = solve_ring(mut p, mut y, 1e-3, .Gmres, mut Saves.none())
+    assert(r.factorisations == 0)
+    assert(furthest(y, p.exact(1e-3)) < 1e-6)
+}
+
+/// The slowest wave alone, and `more`.
+priv fn slow_wave(p: Ring, more: f64, t: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..p.n { out.push(more + p.wave(1, i) * (-p.fades(1) * t).exp()) }
+    out
+}
+
+test "events and saved times need no factors" {
+    // `y[0]` falls from 2 to 1.5 at the time when half of the wave is left.
+    let p = Ring { spread: 20.0, level: .Some(1.5) }
+    let at = 2.0f64.ln() / p.fades(1)
+    let y = slow_wave(p, 1.0, 0.0)
+    let saves = Saves.at([0.5 * at, 1.5 * at])
+    let r = solve_ring(mut p, mut y, 1.7 * at, .Gmres, mut saves)
+    assert(r.events == 1 && r.factorisations == 0)
+    assert(furthest(saves.states[0..p.n], slow_wave(p, 1.0, 0.5 * at)) < 1e-6)
+    assert(furthest(saves.states[p.n..], slow_wave(p, 2.0, 1.5 * at)) < 1e-6)
+    assert(furthest(y, slow_wave(p, 2.0, 1.7 * at)) < 1e-6)
+}
+
+test "what GMRES cannot do is left to the LU" {
+    // The last point is the mean of its neighbours.
+    let p = Ring { spread: 20.0, bound: true }
+    let y = p.exact(0.0)
+    let r = solve_ring(mut p, mut y, 1.0, .Gmres, mut Saves.none())
+    assert(r.products == 0 && r.factorisations > 0)
+    assert((y[199] - 0.5 * (y[198] + y[0])).abs() < 1e-8)
+    // A state that is left out of the error control has no unit to measure in.
+    p = Ring { spread: 20.0 }
+    y = p.exact(0.0)
+    let atols = Vec.filled(p.n, 1e-11f64)
+    atols[3] = std.f64.INFINITY
+    let w = Stiff.new(p)
+    r = bdf(mut p, never, mut y, 0.0, 1.0, Options { rtol: 1e-9, atols, linear: .Gmres }, mut w, mut Saves.none())
+    assert(r.status == .Success && r.products == 0)
+    assert(furthest(y, p.exact(1.0)) < 1e-6)
+    // dy/dspread of the waves.
+    p = Ring { spread: 20.0, parameters: 1 }
+    y = p.exact(0.0)
+    let slope = Vec.filled(p.n, 0.0f64)
+    for i in 0..p.n {
+        y.push(0.0)
+        for k in WAVES { slope[i] -= p.wave(k, i) * (-p.fades(k) * 0.5).exp() * 0.5 * p.fades(k) / p.spread }
+    }
+    r = solve_ring(mut p, mut y, 0.5, .Gmres, mut Saves.none())
+    assert(r.products == 0 && r.factorisations > 0)
+    assert(furthest(y[p.n..], slope) < 1e-6)
+}
+
+/// Whether GMRES begins, and whether without a Jacobian.
+priv fn who_begins(n: u64, work: Option<f64>, full: bool, linear: LinearSolver) -> (bool, bool) {
+    let p = Ring { spread: 1.0, n, work }
+    let w = Stiff.new(p)
+    if full {
+        w.linear.model = Pattern.full(n)
+        w.linear.jac = Vec.filled(n * n, 1.0f64)
+    }
+    let turns = Turns.new(p, mut w, Options { rtol: 1e-9, atol: 1e-11, linear }, false)
+    (turns.gmres, turns.free())
+}
+
+test "who solves the linear systems first" {
+    // Few states: LU. More: GMRES, by the Jacobian or by an `f` that is said to be cheap.
+    assert(who_begins(20, .Some(60.0), false, .Auto) == (false, false))
+    assert(who_begins(200, .None, false, .Auto) == (true, false))
+    assert(who_begins(200, .Some(1e5), false, .Auto) == (true, false))
+    assert(who_begins(200, .Some(600.0), false, .Auto) == (true, true))
+    // The same with a full Jacobian.
+    assert(who_begins(200, .None, true, .Auto) == (true, false))
+    assert(who_begins(200, .Some(1e5), true, .Auto) == (true, false))
+    assert(who_begins(200, .Some(3e4), true, .Auto) == (true, true))
+    assert(who_begins(50, .None, true, .Auto).0 && !who_begins(50, .None, false, .Auto).0 && !who_begins(20, .None, true, .Auto).0)
+    // What was asked for.
+    assert(who_begins(20, .None, true, .Gmres) == (true, false))
+    assert(who_begins(200, .Some(600.0), false, .Lu) == (false, false))
+}
+
+test "products by differences need no Jacobian" {
+    // With an event, and with times to save, whose error is estimated by one more system.
+    let times: Vec<f64> = []
+    for i in 1..10 { times.push(i.to_f64() / 5.0) }
+    let found: Vec<Vec<f64>> = []
+    let reports: Vec<Report> = []
+    for work in [Option<f64>.None, .Some(600.0)] {
+        let p = Ring { spread: 20.0, level: .Some(6.0), work }
+        let y = p.exact(0.0)
+        let saves = Saves.at(times)
+        let r = solve_ring(mut p, mut y, 2.0, .Gmres, mut saves)
+        assert(r.events > 0 && r.products > 0 && r.factorisations == 0)
+        assert((r.jacobians == 0) == work.is_some())
+        found.push(saves.states.clone())
+        reports.push(r)
+    }
+    assert(furthest(found[0], found[1]) < 1e-6)
+    // The differences are nearly exact, so there are not more products, and each one is an `f`.
+    assert(reports[1].products <= reports[0].products * 11 / 10)
+    assert(reports[1].evals >= reports[1].products + reports[1].accepted)
+}

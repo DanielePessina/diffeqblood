@@ -1,0 +1,196 @@
+/// Dense kernels: `C -= A B` on matrices stored row after row.
+/// For large products, A and B are first copied ("packed") into the order in which they are read: that is faster.
+namespace lu
+
+/// Rows and columns that the kernel computes at once, and the depth of a packed product.
+const TALL: u64 = 4
+const BROAD: u64 = 12
+const DEPTH: u64 = 128
+
+/// Copies `m` rows of `k` numbers into strips of four rows, column after column.
+@overflow(wrap)
+fn pack_a(mut out: [f64], a: [f64], at: u64, step: u64, m: u64, k: u64) {
+    let o: u64 = 0
+    let i: u64 = 0
+    while i < m {
+        let have = std.num.min(m - i, TALL)
+        // Four full rows.
+        if have == TALL {
+            let r0 = a[at + i * step..at + i * step + k]
+            let r1 = a[at + (i + 1) * step..at + (i + 1) * step + k]
+            let r2 = a[at + (i + 2) * step..at + (i + 2) * step + k]
+            let r3 = a[at + (i + 3) * step..at + (i + 3) * step + k]
+            for q in 0..k {
+                out[o] = r0[q]
+                out[o + 1] = r1[q]
+                out[o + 2] = r2[q]
+                out[o + 3] = r3[q]
+                o += 4
+            }
+        } else {
+            // The last rows, filled up with zeros.
+            for q in 0..k {
+                for x in 0..TALL { out[o + x] = if x < have { a[at + (i + x) * step + q] } else { 0.0 } }
+                o += TALL
+            }
+        }
+        i += TALL
+    }
+}
+
+/// Copies `k` rows of `n` numbers into strips of twelve columns, row after row.
+@overflow(wrap)
+fn pack_b(mut out: [f64], b: [f64], at: u64, step: u64, k: u64, n: u64) {
+    let o: u64 = 0
+    let j: u64 = 0
+    while j < n {
+        let have = std.num.min(n - j, BROAD)
+        for q in 0..k {
+            let from = at + q * step + j
+            // Twelve full columns, or the last ones filled up with zeros.
+            if have == BROAD {
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b, from), mut out, o)
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b, from + 4), mut out, o + 4)
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b, from + 8), mut out, o + 8)
+            } else {
+                for x in 0..BROAD { out[o + x] = if x < have { b[from + x] } else { 0.0 } }
+            }
+            o += BROAD
+        }
+        j += BROAD
+    }
+}
+
+/// `C -= A B` for packed `A` (`m` by `k`) and `B` (`k` by `n`).
+@overflow(wrap)
+fn sub_packed(mut c: [f64], at: u64, step: u64, pa: [f64], pb: [f64], m: u64, k: u64, n: u64) {
+    if m == 0 || n == 0 || k == 0 { return }
+    let i0: u64 = 0
+    // A part of A that stays in the first-level cache next to a strip of B.
+    while i0 < m {
+        let i1 = std.num.min(i0 + 48, m)
+        let j: u64 = 0
+        // One strip of B after another.
+        while j < n {
+            let strip = pb[j * k..(j + BROAD) * k]
+            let i = i0
+            // One tile of C after another. At the edges, only part of a tile counts.
+            while i < i1 {
+                let a = pa[i * k..(i + TALL) * k]
+                if i + TALL <= m && j + BROAD <= n {
+                    tile(mut c, at + i * step + j, step, a, strip, k)
+                } else {
+                    let edge = [0.0f64; 48]
+                    tile(mut edge, 0, BROAD, a, strip, k)
+                    for y in 0..std.num.min(m - i, TALL) {
+                        for x in 0..std.num.min(n - j, BROAD) { c[at + (i + y) * step + j + x] += edge[y * BROAD + x] }
+                    }
+                }
+                i += TALL
+            }
+            j += BROAD
+        }
+        i0 = i1
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn row_sub(mut r: [f64], x: simd<f64, 4>, y: simd<f64, 4>, z: simd<f64, 4>) {
+    std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(r, 0) - x, mut r, 0)
+    std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(r, 4) - y, mut r, 4)
+    std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(r, 8) - z, mut r, 8)
+}
+
+/// Four rows and twelve columns of `C -= A B`.
+@overflow(wrap)
+priv fn tile(mut c: [f64], at: u64, step: u64, pa: [f64], pb: [f64], k: u64) {
+    // The sums for the tile: `a`, `b`, `c` and `d` are its rows.
+    let z = std.simd.f64x4.splat(0.0)
+    let a0 = z
+    let a1 = z
+    let a2 = z
+    let b0 = z
+    let b1 = z
+    let b2 = z
+    let c0 = z
+    let c1 = z
+    let c2 = z
+    let d0 = z
+    let d1 = z
+    let d2 = z
+    // Add up the products.
+    for q in 0..k {
+        let v = pb[12 * q..12 * q + 12]
+        let l = pa[4 * q..4 * q + 4]
+        let x0 = std.simd.f64x4.load_slice(v, 0)
+        let x1 = std.simd.f64x4.load_slice(v, 4)
+        let x2 = std.simd.f64x4.load_slice(v, 8)
+        let r0 = std.simd.f64x4.splat(l[0])
+        a0 = std.simd.f64x4.fma(r0, x0, a0)
+        a1 = std.simd.f64x4.fma(r0, x1, a1)
+        a2 = std.simd.f64x4.fma(r0, x2, a2)
+        let r1 = std.simd.f64x4.splat(l[1])
+        b0 = std.simd.f64x4.fma(r1, x0, b0)
+        b1 = std.simd.f64x4.fma(r1, x1, b1)
+        b2 = std.simd.f64x4.fma(r1, x2, b2)
+        let r2 = std.simd.f64x4.splat(l[2])
+        c0 = std.simd.f64x4.fma(r2, x0, c0)
+        c1 = std.simd.f64x4.fma(r2, x1, c1)
+        c2 = std.simd.f64x4.fma(r2, x2, c2)
+        let r3 = std.simd.f64x4.splat(l[3])
+        d0 = std.simd.f64x4.fma(r3, x0, d0)
+        d1 = std.simd.f64x4.fma(r3, x1, d1)
+        d2 = std.simd.f64x4.fma(r3, x2, d2)
+    }
+    // Subtract the sums from C.
+    row_sub(mut c[at..at + 12], a0, a1, a2)
+    row_sub(mut c[at + step..at + step + 12], b0, b1, b2)
+    row_sub(mut c[at + 2 * step..at + 2 * step + 12], c0, c1, c2)
+    row_sub(mut c[at + 3 * step..at + 3 * step + 12], d0, d1, d2)
+}
+
+/// `C -= A B` without packing, for products with few inner terms.
+@overflow(wrap)
+fn sub_small(mut c: [f64], at: u64, step: u64, a: [f64], a_at: u64, a_step: u64, b: [f64], b_at: u64, b_step: u64, m: u64, k: u64, n: u64) {
+    for i in 0..m { sub_row(mut c[at + i * step..at + i * step + n], a[a_at + i * a_step..a_at + i * a_step + k], b, b_at, b_step) }
+}
+
+/// `row -= l B`
+@inline @overflow(wrap)
+priv fn sub_row(mut row: [f64], l: [f64], b: [f64], b_at: u64, b_step: u64) {
+    let (k, n) = (l.len(), row.len())
+    let q: u64 = 0
+    // Four rows of B at a time.
+    while q + 4 <= k {
+        let b0 = b[b_at + q * b_step..b_at + q * b_step + n]
+        let b1 = b[b_at + (q + 1) * b_step..b_at + (q + 1) * b_step + n]
+        let b2 = b[b_at + (q + 2) * b_step..b_at + (q + 2) * b_step + n]
+        let b3 = b[b_at + (q + 3) * b_step..b_at + (q + 3) * b_step + n]
+        let (s0, s1, s2, s3) = (-l[q], -l[q + 1], -l[q + 2], -l[q + 3])
+        let v0 = std.simd.f64x4.splat(s0)
+        let v1 = std.simd.f64x4.splat(s1)
+        let v2 = std.simd.f64x4.splat(s2)
+        let v3 = std.simd.f64x4.splat(s3)
+        let j: u64 = 0
+        while j + 4 <= n {
+            let x = std.simd.f64x4.fma(v0, std.simd.f64x4.load_slice(b0, j), std.simd.f64x4.load_slice(row, j))
+            x = std.simd.f64x4.fma(v1, std.simd.f64x4.load_slice(b1, j), x)
+            x = std.simd.f64x4.fma(v2, std.simd.f64x4.load_slice(b2, j), x)
+            x = std.simd.f64x4.fma(v3, std.simd.f64x4.load_slice(b3, j), x)
+            std.simd.f64x4.store_slice(x, mut row, j)
+            j += 4
+        }
+        while j < n {
+            row[j] += s0 * b0[j] + s1 * b1[j] + s2 * b2[j] + s3 * b3[j]
+            j += 1
+        }
+        q += 4
+    }
+    // The rows that are left.
+    while q < k {
+        let bq = b[b_at + q * b_step..b_at + q * b_step + n]
+        let s = -l[q]
+        for j in 0..n { row[j] = std.f64.fma(s, bq[j], row[j]) }
+        q += 1
+    }
+}

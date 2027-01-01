@@ -1,0 +1,105 @@
+namespace bde.solve_tests
+
+fn decay(t: f64, y: [f64], mut dy: [f64]) { dy[0] = -y[0] }
+
+/// y' = 2 t y, y(0) = 1, so y = exp(t^2). Catches wrong stage times, which decay cannot.
+fn gauss(t: f64, y: [f64], mut dy: [f64]) { dy[0] = 2.0 * t * y[0] }
+
+fn oscillator(t: f64, y: [f64], mut dy: [f64]) {
+    dy[0] = y[1]
+    dy[1] = -y[0]
+}
+
+/// y' = y^2, y(0) = 1 blows up at t = 1.
+fn blowup(t: f64, y: [f64], mut dy: [f64]) { dy[0] = y[0] * y[0] }
+
+fn nan_after_half(t: f64, y: [f64], mut dy: [f64]) { dy[0] = if t > 0.5 { std.f64.NAN } else { 1.0 } }
+
+fn fixed_error<M: bde.Tableau>(steps: u64) -> f64 {
+    let w = bde.Work.new()
+    let y: Vec<f64> = [1.0]
+    let _ = bde.solve_fixed<M>(gauss, mut y, 0.0, 1.0, steps, mut w)
+    (y[0] - 1.0f64.exp()).abs()
+}
+
+/// Observed order from halving the step.
+fn observed<M: bde.Tableau>(steps: u64) -> f64 {
+    (fixed_error<M>(steps) / fixed_error<M>(steps * 2)).log2()
+}
+
+test "every method converges at its stated order" {
+    assert (observed<bde.Euler>(400) - 1.0).abs() < 0.1
+    assert (observed<bde.Heun>(200) - 2.0).abs() < 0.1
+    assert (observed<bde.Bs3>(100) - 3.0).abs() < 0.15
+    assert (observed<bde.Rk4>(50) - 4.0).abs() < 0.15
+    assert (observed<bde.Dopri5>(20) - 5.0).abs() < 0.4
+    assert (observed<bde.Tsit5>(20) - 5.0).abs() < 0.4
+}
+
+fn adaptive_error<M: bde.Tableau>(tol: f64) -> f64 {
+    let w = bde.Work.new()
+    let y: Vec<f64> = [1.0, 0.0]
+    let r = bde.solve<M>(oscillator, mut y, 0.0, 10.0, bde.Options { rtol: tol, atol: tol }, mut w)
+    assert r.status == bde.Status.Success && r.t == 10.0
+    (y[0] - 10.0f64.cos()).abs().max((y[1] + 10.0f64.sin()).abs())
+}
+
+test "adaptive error follows the tolerance" {
+    assert adaptive_error<bde.Tsit5>(1e-6) < 1e-4
+    assert adaptive_error<bde.Tsit5>(1e-10) < 1e-8
+    assert adaptive_error<bde.Dopri5>(1e-10) < 1e-8
+    assert adaptive_error<bde.Bs3>(1e-7) < 1e-5
+}
+
+test "integrating backwards returns to the start" {
+    let w = bde.Work.new()
+    let y: Vec<f64> = [(-2.0f64).exp()]
+    let r = bde.solve<bde.Tsit5>(decay, mut y, 2.0, 0.0, bde.Options { rtol: 1e-9, atol: 1e-12 }, mut w)
+    assert r.status == bde.Status.Success && r.t == 0.0
+    assert (y[0] - 1.0).abs() < 1e-7
+}
+
+test "failures are reported, with the last good state" {
+    let w = bde.Work.new()
+    let y: Vec<f64> = [1.0]
+    let r = bde.solve<bde.Tsit5>(blowup, mut y, 0.0, 2.0, bde.Options {}, mut w)
+    assert r.status != bde.Status.Success && r.t < 1.001 && y[0].is_finite()
+
+    y = [0.0]
+    r = bde.solve<bde.Tsit5>(nan_after_half, mut y, 0.0, 1.0, bde.Options {}, mut w)
+    assert r.status == bde.Status.NonFinite && r.t <= 0.5 && (y[0] - r.t).abs() < 1e-9
+
+    y = [1.0]
+    r = bde.solve<bde.Tsit5>(decay, mut y, 0.0, 1.0, bde.Options { max_steps: 1 }, mut w)
+    assert r.status == bde.Status.MaxSteps
+    assert bde.solve<bde.Rk4>(decay, mut y, 0.0, 1.0, bde.Options {}, mut w).status == bde.Status.NoErrorEstimate
+    assert bde.solve<bde.Tsit5>(decay, mut y, 0.0, 1.0, bde.Options { rtol: std.f64.NAN }, mut w).status == bde.Status.BadInput
+    assert bde.solve<bde.Tsit5>(decay, mut y, 0.0, std.f64.NAN, bde.Options {}, mut w).status == bde.Status.BadInput
+}
+
+test "a second solve with the same workspace does not allocate" {
+    let w = bde.Work.new()
+    let y: Vec<f64> = [1.0, 0.0]
+    let _ = bde.solve<bde.Tsit5>(oscillator, mut y, 0.0, 1.0, bde.Options {}, mut w)
+    let before = std.perf.heap_allocs()
+    let _ = bde.solve<bde.Tsit5>(oscillator, mut y, 1.0, 2.0, bde.Options {}, mut w)
+    assert std.perf.heap_allocs() == before
+}
+
+/// Each component decays at its own rate, so a mixed-up index changes the answer.
+fn decays(t: f64, y: [f64], mut dy: [f64]) {
+    for i in 0..y.len() { dy[i] = -(i + 1).to_f64() * 0.1 * y[i] }
+}
+
+test "every state is right at sizes that use the 16-, 4- and 1-wide loops" {
+    let w = bde.Work.new()
+    for n in [1u64, 3, 4, 7, 16, 23, 37] {
+        let y: Vec<f64> = Vec.filled(n, 1.0)
+        let r = bde.solve<bde.Tsit5>(decays, mut y, 0.0, 1.0, bde.Options { rtol: 1e-10, atol: 1e-12 }, mut w)
+        assert r.status == bde.Status.Success
+        for i in 0..n { assert (y[i] - (-(i + 1).to_f64() * 0.1).exp()).abs() < 1e-8 }
+        y = Vec.filled(n, 1.0)
+        let _ = bde.solve_fixed<bde.Rk4>(decays, mut y, 0.0, 1.0, 200, mut w)
+        for i in 0..n { assert (y[i] - (-(i + 1).to_f64() * 0.1).exp()).abs() < 1e-7 }
+    }
+}

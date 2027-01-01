@@ -1,0 +1,505 @@
+/// The numbers of a sparse LU, for a pattern that `plan` has prepared.
+/// LU writes a matrix as a lower triangle L times an upper triangle U. After that, solving is cheap.
+namespace lu
+
+/// Columns eliminated together inside a wide block, and how many of them before the rest is touched.
+priv const PANEL: u64 = 8
+priv const WIDE_PANEL: u64 = 64
+
+/// L and U of one matrix, and the scratch memory to compute them. Factoring again allocates nothing.
+pub struct Factors {
+    u: Vec<f64>
+    l: Vec<f64>
+    s: Vec<f64>
+    /// The row that each elimination step swapped with its own, counted inside the block.
+    swap: Vec<u64>
+    /// One over each pivot.
+    inv: Vec<f64>
+    pa: Vec<f64>
+    pb: Vec<f64>
+    x: Vec<f64>
+    y: Vec<f64>
+    /// The same for `solve_many`, empty until then.
+    many_x: Vec<f64>
+    many_y: Vec<f64>
+    /// A large block on its way to `Dense` and back, empty until then.
+    block: Vec<f64>
+}
+
+/// What a library for full matrices, such as LAPACK, can do with one large block of `.0` columns, with `.1` rows below them.
+/// The block is in one array: its square part column after column, then the rest of its rows of U, then its rows of L, each row after
+/// row, and then a place for the row that each step swaps with its own, counted from 0.
+@derive(Copy)
+pub enum Dense {
+    /// Eliminates the columns. False if a pivot is zero.
+    Eliminate(u64, u64)
+    /// Subtracts L times U from what is left for the parent, which is row after row in the second array.
+    Subtract(u64, u64)
+}
+
+pub fn Factors.new(p: Plan) -> Factors {
+    let wide = (p.tallest + BROAD) * DEPTH
+    Factors {
+        u: Vec.filled(p.u_at[p.blocks], 0.0)
+        l: Vec.filled(p.l_at[p.blocks], 0.0)
+        s: Vec.filled(p.s_len, 0.0)
+        swap: Vec.filled(p.n, 0u64)
+        inv: Vec.filled(p.n, 0.0)
+        pa: Vec.filled(wide, 0.0)
+        pb: Vec.filled(wide, 0.0)
+        x: Vec.filled(p.n, 0.0)
+        y: Vec.filled(p.tallest, 0.0)
+        many_x: []
+        many_y: []
+        block: []
+    }
+}
+
+/// Factors the matrix with the entries `a`, in the order of the pattern given to `plan`. Rows are only
+/// swapped inside a block, so the result can be inaccurate: check a residual. False if a pivot is zero
+/// or not finite.
+pub fn Factors.factor(mut f: Factors, p: Plan, a: [f64]) -> bool requires a.len() == p.entries { f.factor_with(p, a, NONE, { _, _, _ => false }) }
+
+/// The same, but `library` does the large blocks: those that take at least as much work as a full matrix of size `large`.
+pub fn Factors.factor_with(mut f: Factors, p: Plan, a: [f64], large: u64, library: (Dense, [f64], mut [f64]) -> bool) -> bool requires a.len() == p.entries {
+    if p.n <= TINY { return f.factor_tiny(p, a) }
+    if p.full {
+        if large <= p.n { return eliminate_full(mut f, p.n, a, library) }
+        turn(mut f.u, 0, p.n, a, 0, p.n, p.n)
+        return eliminate(mut f, p.n, 0, 0, 0, 0, 0)
+    }
+    for b in 0..p.blocks {
+        // Collect the numbers of the block, then eliminate its columns.
+        assemble(mut f, p, a, b)
+        let (w, r) = (p.first[b + 1] - p.first[b], p.rows_at[b + 1] - p.rows_at[b])
+        let good = if large != NONE && w * (w + r) * (w + r) >= large * large * large { eliminate_outside(mut f, w, r, p.u_at[b], p.l_at[b], p.s_at[b], p.first[b], library) } else { eliminate(mut f, w, r, p.u_at[b], p.l_at[b], p.s_at[b], p.first[b]) }
+        if !good { return false }
+    }
+    true
+}
+
+/// As `factor_with` for a very small matrix, which is one full block. Without the steps for panels, other blocks and libraries.
+@overflow(wrap)
+priv fn Factors.factor_tiny(mut f: Factors, p: Plan, a: [f64]) -> bool {
+    let n = p.n
+    std.slice.fill(mut f.u, 0.0)
+    for e in 0..a.len() { f.u[p.to[e]] = a[p.from[e]] }
+    eliminate_tiny(mut f.u[0..n * n], mut f.swap[0..n], mut f.inv[0..n])
+}
+
+/// Puts L and U in the place of the full matrix `u`. False if a pivot is zero or not finite.
+@inline @overflow(wrap)
+priv fn eliminate_tiny(mut u: [f64], mut swap: [u64], mut inv: [f64]) -> bool {
+    let n = inv.len()
+    for k in 0..n {
+        // The pivot: the largest number left in this column.
+        let best = k
+        let most = u[k * n + k].abs()
+        for i in k + 1..n {
+            let size = u[i * n + k].abs()
+            if size > most {
+                most = size
+                best = i
+            }
+        }
+        if !(most > 0.0 && most.is_finite()) { return false }
+        swap[k] = best
+        if best != k { for j in 0..n { u.swap(k * n + j, best * n + j) } }
+        // Subtract multiples of its row from the rows below, and keep those multiples.
+        inv[k] = 1.0 / u[k * n + k]
+        for i in k + 1..n {
+            let by = u[i * n + k] * inv[k]
+            u[i * n + k] = by
+            for j in k + 1..n { u[i * n + j] = std.f64.fma(-by, u[k * n + j], u[i * n + j]) }
+        }
+    }
+    true
+}
+
+/// Solves with those L and U: puts the solution in the place of `b`, whose number `perm[i]` is eliminated as number `i`.
+/// With a size that the compiler knows, the loops of `solve_of` become straight code.
+priv fn solve_tiny(mut b: [f64], perm: [u64], u: [f64], swap: [u64], inv: [f64]) {
+    match b.len() {
+        1 => solve_of(1, mut b, perm, u, swap, inv)
+        2 => solve_of(2, mut b, perm, u, swap, inv)
+        3 => solve_of(3, mut b, perm, u, swap, inv)
+        4 => solve_of(4, mut b, perm, u, swap, inv)
+        5 => solve_of(5, mut b, perm, u, swap, inv)
+        n => solve_of(n, mut b, perm, u, swap, inv)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn solve_of(n: u64, mut b: [f64], perm: [u64], u: [f64], swap: [u64], inv: [f64]) {
+    let x = [0.0f64; 6]
+    for i in 0..n { x[i] = b[perm[i]] }
+    for k in 0..n {
+        let other = x[swap[k]]
+        x[swap[k]] = x[k]
+        x[k] = other
+    }
+    // Forward with L, then backward with U. The unknown that was found last comes last in each sum, so that nothing else waits for it.
+    for i in 1..n {
+        for j in 0..i { x[i] = std.f64.fma(-u[i * n + j], x[j], x[i]) }
+    }
+    for up in 0..n {
+        let i = n - 1 - up
+        for back in 0..up {
+            let j = n - 1 - back
+            x[i] = std.f64.fma(-u[i * n + j], x[j], x[i])
+        }
+        x[i] *= inv[i]
+    }
+    for i in 0..n { b[perm[i]] = x[i] }
+}
+
+/// Sets up the front of block `b` from the matrix and from what the children left.
+@overflow(wrap)
+priv fn assemble(mut f: Factors, p: Plan, a: [f64], b: u64) {
+    let (w, r) = (p.first[b + 1] - p.first[b], p.rows_at[b + 1] - p.rows_at[b])
+    let (u0, l0, s0) = (p.u_at[b], p.l_at[b], p.s_at[b])
+    let step = w + r
+    // Start from zeros.
+    std.slice.fill(mut f.u[u0..u0 + w * step], 0.0)
+    std.slice.fill(mut f.l[l0..l0 + r * w], 0.0)
+    std.slice.fill(mut f.s[s0..s0 + r * r], 0.0)
+    let u_len = f.u.len()
+    // Put in the entries of the matrix.
+    for e in p.entry_at[b]..p.entry_at[b + 1] {
+        let to = p.to[e]
+        if to < u_len { f.u[to] = a[p.from[e]] } else { f.l[to - u_len] = a[p.from[e]] }
+    }
+    // Add what each child block left.
+    for k in p.kids_at[b]..p.kids_at[b + 1] {
+        let c = p.kids[k]
+        let into = p.into[p.rows_at[c]..p.rows_at[c + 1]]
+        let rc = into.len()
+        // The first `m` rows of the child are eliminated here, the others are passed on.
+        let m: u64 = 0
+        while m < rc && into[m] < w { m += 1 }
+        for i in 0..rc {
+            let from = p.s_at[c] + i * rc
+            // Rows that this block eliminates go to U, the others to L and to the part that is passed on.
+            if i < m {
+                scatter(mut f.u[u0 + into[i] * step..u0 + into[i] * step + step], f.s[from..from + rc], into)
+            } else {
+                let at = into[i] - w
+                if m > 0 { scatter(mut f.l[l0 + at * w..l0 + at * w + w], f.s[from..from + m], into) }
+                let base = s0 + at * r - w
+                for j in m..rc { f.s[base + into[j]] += f.s[from + j] }
+            }
+        }
+    }
+}
+
+/// Adds each number of a child's row to its place in the parent's.
+@inline @overflow(wrap)
+priv fn scatter(mut row: [f64], kid: [f64], into: [u64]) { for j in 0..kid.len() { row[into[j]] += kid[j] } }
+
+/// Divides columns `k0..k1` of a row below the block by U.
+@inline @overflow(wrap)
+priv fn divide(mut row: [f64], u: [f64], u0: u64, step: u64, inv: [f64], k0: u64, k1: u64) {
+    for k in k0..k1 {
+        let by = row[k] * inv[k]
+        row[k] = by
+        let pivot = u[u0 + k * step..u0 + k * step + k1]
+        for j in k + 1..k1 { row[j] = std.f64.fma(-by, pivot[j], row[j]) }
+    }
+}
+
+/// `row[to..] -= by * row[from..]` for two rows of `u`.
+@inline(always) @overflow(wrap)
+priv fn take(mut u: [f64], to: u64, from: u64, by: f64, n: u64) {
+    let v = std.simd.f64x4.splat(-by)
+    let j: u64 = 0
+    // Four numbers at a time, then the rest.
+    while j + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(u, from + j), std.simd.f64x4.load_slice(u, to + j)), mut u, to + j)
+        j += 4
+    }
+    while j < n {
+        u[to + j] = std.f64.fma(-by, u[from + j], u[to + j])
+        j += 1
+    }
+}
+
+/// Finds the pivots `k0..k1` of a block and eliminates those columns, but changes only those columns.
+@overflow(wrap)
+priv fn pivots(mut f: Factors, w: u64, step: u64, u0: u64, col: u64, k0: u64, k1: u64) -> bool {
+    for k in k0..k1 {
+        // The pivot: the largest number left in this column.
+        let best = k
+        let most = f.u[u0 + k * step + k].abs()
+        for i in k + 1..w {
+            let size = f.u[u0 + i * step + k].abs()
+            if size > most {
+                most = size
+                best = i
+            }
+        }
+        if !(most > 0.0 && most.is_finite()) { return false }
+        // Swap its row up.
+        f.swap[col + k] = best
+        if best != k { for j in 0..step { f.u.swap(u0 + k * step + j, u0 + best * step + j) } }
+        // Subtract multiples of the pivot row from the rows below, and keep those multiples.
+        let inv = 1.0 / f.u[u0 + k * step + k]
+        f.inv[col + k] = inv
+        for i in k + 1..w {
+            let by = f.u[u0 + i * step + k] * inv
+            f.u[u0 + i * step + k] = by
+            if by != 0.0 { take(mut f.u, u0 + i * step + k + 1, u0 + k * step + k + 1, by, k1 - k - 1) }
+        }
+    }
+    true
+}
+
+/// Solves with the unit triangle of the pivots `k0..k1` for `n` columns from `at`.
+@inline @overflow(wrap)
+priv fn upper_rows(mut f: Factors, step: u64, u0: u64, k0: u64, k1: u64, at: u64, n: u64) {
+    for i in k0 + 1..k1 {
+        for k in k0..i {
+            let by = f.u[u0 + i * step + k]
+            take(mut f.u, u0 + i * step + at, u0 + k * step + at, by, n)
+        }
+    }
+}
+
+/// A full matrix `a` of size `n`, column after column, is already as the library wants it.
+priv fn eliminate_full(mut f: Factors, n: u64, a: [f64], library: (Dense, [f64], mut [f64]) -> bool) -> bool {
+    let all = n * n
+    if f.block.len() < all + n { f.block = Vec.filled(all + n, 0.0) }
+    let _ = std.slice.copy_from(mut f.block[0..all], a)
+    if !library(.Eliminate(n, 0), [], mut f.block[0..all + n]) { return false }
+    turn(mut f.u, 0, n, f.block, 0, n, n)
+    for k in 0..n {
+        f.swap[k] = f.block[all + k].to_u64()
+        f.inv[k] = 1.0 / f.u[k * n + k]
+        if !f.inv[k].is_finite() { return false }
+    }
+    true
+}
+
+/// As `eliminate`, by the library.
+@overflow(wrap)
+priv fn eliminate_outside(mut f: Factors, w: u64, r: u64, u0: u64, l0: u64, s0: u64, col: u64, library: (Dense, [f64], mut [f64]) -> bool) -> bool {
+    let step = w + r
+    let (above, below, swaps) = (w * w, w * step, w * step + r * w)
+    if f.block.len() < swaps + w { f.block = Vec.filled(swaps + w, 0.0) }
+    // The square part goes by columns, the rest as it is.
+    turn(mut f.block, 0, w, f.u, u0, step, w)
+    for i in 0..w { let _ = std.slice.copy_from(mut f.block[above + i * r..above + (i + 1) * r], f.u[u0 + i * step + w..u0 + (i + 1) * step]) }
+    let _ = std.slice.copy_from(mut f.block[below..swaps], f.l[l0..l0 + r * w])
+    if !library(.Eliminate(w, r), [], mut f.block[0..swaps + w]) { return false }
+    if r > 0 && !library(.Subtract(w, r), f.block[0..swaps], mut f.s[s0..s0 + r * r]) { return false }
+    // And back.
+    turn(mut f.u, u0, step, f.block, 0, w, w)
+    for i in 0..w { let _ = std.slice.copy_from(mut f.u[u0 + i * step + w..u0 + (i + 1) * step], f.block[above + i * r..above + (i + 1) * r]) }
+    let _ = std.slice.copy_from(mut f.l[l0..l0 + r * w], f.block[below..swaps])
+    for k in 0..w {
+        f.swap[col + k] = f.block[swaps + k].to_u64()
+        f.inv[col + k] = 1.0 / f.u[u0 + k * step + k]
+        if !f.inv[col + k].is_finite() { return false }
+    }
+    true
+}
+
+/// Turns an `n` by `n` matrix: rows become columns. Small squares at a time, which is kinder to the cache.
+@overflow(wrap)
+priv fn turn(mut out: [f64], at: u64, step: u64, a: [f64], from: u64, a_step: u64, n: u64) {
+    let whole = n / 8 * 8
+    for i in 0..whole / 8 { for j in 0..whole / 8 { turn_square(mut out, at + 8 * j * step + 8 * i, step, a, from + 8 * i * a_step + 8 * j, a_step) } }
+    // The rows and columns that are left.
+    for i in 0..n { for j in (if i < whole { whole } else { 0 })..n { out[at + j * step + i] = a[from + i * a_step + j] } }
+}
+
+/// Eight rows and columns of `turn`.
+@inline @overflow(wrap)
+priv fn turn_square(mut out: [f64], at: u64, step: u64, a: [f64], from: u64, a_step: u64) {
+    let all = [0.0f64; 64]
+    for i in 0u64..8 {
+        let row = a[from + i * a_step..from + i * a_step + 8]
+        for j in 0u64..8 { all[8 * j + i] = row[j] }
+    }
+    for j in 0u64..8 { let _ = std.slice.copy_from(mut out[at + j * step..at + j * step + 8], all[8 * j..8 * j + 8]) }
+}
+
+/// Eliminates the `w` columns of a front. False if a pivot is zero or not finite.
+///
+/// Two levels: the triangles are solved `PANEL` columns at a time, so that almost all the work is in
+/// products, and what is far from the diagonal waits for `WIDE_PANEL` columns, so that it is read less often.
+@overflow(wrap)
+priv fn eliminate(mut f: Factors, w: u64, r: u64, u0: u64, l0: u64, s0: u64, col: u64) -> bool {
+    let step = w + r
+    let from: u64 = 0
+    // One wide panel of columns after another.
+    while from < w {
+        let end = std.num.min(from + WIDE_PANEL, w)
+        let k0 = from
+        // Inside it, one narrow panel after another.
+        while k0 < end {
+            let k1 = std.num.min(k0 + PANEL, end)
+            // Eliminate the narrow panel, also in the rows below the block.
+            if !pivots(mut f, w, step, u0, col, k0, k1) { return false }
+            for i in 0..r { divide(mut f.l[l0 + i * w..l0 + (i + 1) * w], f.u, u0, step, f.inv[col..col + w], k0, k1) }
+            // Update the rest of the wide panel: U, then L.
+            if k1 < end {
+                upper_rows(mut f, step, u0, k0, k1, k1, end - k1)
+                let depth = k1 - k0
+                pack_b(mut f.pb, f.u, u0 + k0 * step + k1, step, depth, end - k1)
+                pack_a(mut f.pa, f.u, u0 + k1 * step + k0, step, w - k1, depth)
+                sub_packed(mut f.u, u0 + k1 * step + k1, step, f.pa, f.pb, w - k1, depth, end - k1)
+                if r > 0 {
+                    pack_a(mut f.pa, f.l, l0 + k0, w, r, depth)
+                    sub_packed(mut f.l, l0 + k1, w, f.pa, f.pb, r, depth, end - k1)
+                }
+            }
+            k0 = k1
+        }
+        // The rows of these pivots, to the right of `end`.
+        let n = step - end
+        k0 = from
+        while k0 < end && n > 0 {
+            let k1 = std.num.min(k0 + PANEL, end)
+            upper_rows(mut f, step, u0, k0, k1, end, n)
+            if k1 < end {
+                pack_b(mut f.pb, f.u, u0 + k0 * step + end, step, k1 - k0, n)
+                pack_a(mut f.pa, f.u, u0 + k1 * step + k0, step, end - k1, k1 - k0)
+                sub_packed(mut f.u, u0 + k1 * step + end, step, f.pa, f.pb, end - k1, k1 - k0, n)
+            }
+            k0 = k1
+        }
+        // Update the columns after the wide panel: U, then L.
+        if end < w {
+            let depth = end - from
+            pack_b(mut f.pb, f.u, u0 + from * step + end, step, depth, n)
+            pack_a(mut f.pa, f.u, u0 + end * step + from, step, w - end, depth)
+            sub_packed(mut f.u, u0 + end * step + end, step, f.pa, f.pb, w - end, depth, n)
+            if r > 0 {
+                pack_a(mut f.pa, f.l, l0 + from, w, r, depth)
+                sub_packed(mut f.l, l0 + end, w, f.pa, f.pb, r, depth, w - end)
+            }
+        }
+        from = end
+    }
+    // What is left for the parent block: subtract L times U.
+    if r == 0 { return true }
+    if w < 8 || r < 8 {
+        sub_small(mut f.s, s0, r, f.l, l0, w, f.u, u0 + w, step, r, w, r)
+        return true
+    }
+    // The same for large blocks, in packed pieces.
+    let q: u64 = 0
+    while q < w {
+        let depth = std.num.min(w - q, DEPTH)
+        pack_a(mut f.pa, f.l, l0 + q, w, r, depth)
+        pack_b(mut f.pb, f.u, u0 + q * step + w, step, depth, r)
+        sub_packed(mut f.s, s0, r, f.pa, f.pb, r, depth, r)
+        q += depth
+    }
+    true
+}
+
+/// Puts the solution of `A x = b` in the place of `b`.
+@overflow(wrap)
+pub fn Factors.solve(mut f: Factors, p: Plan, mut b: [f64]) requires b.len() == p.n {
+    if p.n <= TINY {
+        solve_tiny(mut b, p.perm, f.u, f.swap, f.inv)
+        return
+    }
+    // Put `b` in the order of elimination.
+    for k in 0..p.n { f.x[k] = b[p.perm[k]] }
+    sweep(p, f.u, f.l, f.swap, f.inv, mut f.x, mut f.y)
+    // Back to the original order.
+    for k in 0..p.n { b[p.perm[k]] = f.x[k] }
+}
+
+/// Solves in the order of elimination. Each array comes by itself, as the compiler then need not read its address again after every number that is written.
+@overflow(wrap)
+priv fn sweep(p: Plan, u_all: [f64], l_all: [f64], swap: [u64], inv: [f64], mut xs: [f64], mut ys: [f64]) {
+    // Forward with L, block by block.
+    for d in 0..p.blocks {
+        let (at, w, r) = (p.first[d], p.first[d + 1] - p.first[d], p.rows_at[d + 1] - p.rows_at[d])
+        let step = w + r
+        if w == 1 {
+            // One column, as in most blocks of a very sparse matrix: no swaps, nothing inside.
+            let x = xs[at]
+            let (l, rows) = (l_all[p.l_at[d]..p.l_at[d] + r], p.rows[p.rows_at[d]..p.rows_at[d] + r])
+            for i in 0..r { xs[rows[i]] -= l[i] * x }
+            continue
+        }
+        // As in LAPACK, the swaps moved whole rows, so they all come first.
+        for k in 0..w { xs.swap(at + k, at + swap[at + k]) }
+        // Solve inside the block.
+        for i in 1..w { xs[at + i] -= dot(u_all[p.u_at[d] + i * step..p.u_at[d] + i * step + i], xs[at..at + i]) }
+        if w == 2 {
+            let (x, z) = (xs[at], xs[at + 1])
+            let (l, rows) = (l_all[p.l_at[d]..p.l_at[d] + 2 * r], p.rows[p.rows_at[d]..p.rows_at[d] + r])
+            for i in 0..r { xs[rows[i]] -= l[2 * i] * x + l[2 * i + 1] * z }
+            continue
+        }
+        // Subtract the result from the rows below the block.
+        let x = xs[at..at + w]
+        for i in 0..r { ys[i] = dot(l_all[p.l_at[d] + i * w..p.l_at[d] + (i + 1) * w], x) }
+        for i in 0..r { xs[p.rows[p.rows_at[d] + i]] -= ys[i] }
+    }
+    // Backward with U, from the last block to the first.
+    for back in 0..p.blocks {
+        let d = p.blocks - 1 - back
+        let (at, w, r) = (p.first[d], p.first[d + 1] - p.first[d], p.rows_at[d + 1] - p.rows_at[d])
+        let step = w + r
+        if w == 1 {
+            let (u, rows) = (u_all[p.u_at[d] + 1..p.u_at[d] + step], p.rows[p.rows_at[d]..p.rows_at[d] + r])
+            let sum = xs[at]
+            for i in 0..r { sum -= u[i] * xs[rows[i]] }
+            xs[at] = sum * inv[at]
+            continue
+        }
+        if w == 2 {
+            let (u, rows) = (u_all[p.u_at[d]..p.u_at[d] + 2 * step], p.rows[p.rows_at[d]..p.rows_at[d] + r])
+            let (one, two) = (xs[at], xs[at + 1])
+            for i in 0..r {
+                let x = xs[rows[i]]
+                one -= u[2 + i] * x
+                two -= u[step + 2 + i] * x
+            }
+            two *= inv[at + 1]
+            xs[at + 1] = two
+            xs[at] = (one - u[1] * two) * inv[at]
+            continue
+        }
+        // Collect the later unknowns that this block needs.
+        for i in 0..r { ys[i] = xs[p.rows[p.rows_at[d] + i]] }
+        // Solve inside the block, last row first.
+        for up in 0..w {
+            let k = w - 1 - up
+            let row = u_all[p.u_at[d] + k * step..p.u_at[d] + (k + 1) * step]
+            let sum = dot(row[w..step], ys[0..r]) + dot(row[k + 1..w], xs[at + k + 1..at + w])
+            xs[at + k] = (xs[at + k] - sum) * inv[at + k]
+        }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn dot(a: [f64], other: [f64]) -> f64 {
+    let n = a.len()
+    let b = other[0..n]
+    let s0 = std.simd.f64x4.splat(0.0)
+    let s1 = s0
+    let j: u64 = 0
+    // Eight numbers at a time, then the rest.
+    while j + 8 <= n {
+        s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, j), std.simd.f64x4.load_slice(b, j), s0)
+        s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, j + 4), std.simd.f64x4.load_slice(b, j + 4), s1)
+        j += 8
+    }
+    if j + 4 <= n {
+        s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, j), std.simd.f64x4.load_slice(b, j), s0)
+        j += 4
+    }
+    let sum = std.simd.f64x4.reduce_add(s0 + s1)
+    while j < n {
+        sum = std.f64.fma(a[j], b[j], sum)
+        j += 1
+    }
+    sum
+}

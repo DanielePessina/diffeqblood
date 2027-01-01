@@ -1,0 +1,51 @@
+/// Large blocks of the sparse LU through a LAPACK that is on the computer, such as Apple's Accelerate.
+/// It is not linked: whoever calls the solver gives the addresses of three of its functions, or none. See `lu.Dense`.
+namespace bde_capi
+
+/// From this size on, and the addresses of LAPACK's `dgetrf` and of BLAS's `dtrsm` and `dgemm`, whose integers have 32 bits.
+@derive(Copy)
+struct Library { large: u64, getrf: u64, trsm: u64, gemm: u64 }
+
+/// `numbers` has the four in this order, or is empty.
+fn Library.new(numbers: [u64]) -> Library {
+    if numbers.len() == 0 { Library { large: lu.NONE, getrf: 0, trsm: 0, gemm: 0 } } else { Library { large: numbers[0], getrf: numbers[1], trsm: numbers[2], gemm: numbers[3] } }
+}
+
+/// The three functions, as Fortran has them: every number comes by its address, so as an array of one, and matrices are column after column.
+shareable extern service Lapack {
+    @indirect fn getrf(f: u64, @ptr m: [i32], @ptr n: [i32], @ptr mut a: [f64], @ptr lda: [i32], @ptr mut swaps: [i32], @ptr mut info: [i32])
+    @indirect fn trsm(f: u64, @ptr side: [u8], @ptr which: [u8], @ptr turned: [u8], @ptr unit: [u8], @ptr m: [i32], @ptr n: [i32], @ptr by: [f64], @ptr a: [f64], @ptr lda: [i32], @ptr mut b: [f64], @ptr ldb: [i32])
+    @indirect fn gemm(f: u64, @ptr turned_a: [u8], @ptr turned_b: [u8], @ptr m: [i32], @ptr n: [i32], @ptr k: [i32], @ptr by: [f64], @ptr a: [f64], @ptr lda: [i32], @ptr b: [f64], @ptr ldb: [i32], @ptr keep: [f64], @ptr mut c: [f64], @ptr ldc: [i32])
+}
+
+/// Does what `lu.Dense` says. For Fortran, our rows of U and L are the columns of the turned matrices.
+fn Library.answer(l: Library, move what: lu.Dense, block: [f64], mut out: [f64]) -> bool needs { Lapack } {
+    match what {
+        .Eliminate(w, r) => {
+            let (n, m) = ([w.to_i32()], [r.to_i32()])
+            let (above, below, places) = (w * w, w * (w + r), w * (w + r) + r * w)
+            let swaps = Vec.filled(w, 0i32)
+            let bad = [0i32]
+            Lapack.getrf(l.getrf, n, n, mut out[0..above], n, mut swaps, mut bad)
+            // LAPACK counts from 1.
+            for k in 0..w { out[places + k] = (swaps[k] - 1).to_f64() }
+            if bad[0] != 0 { return false }
+            if r == 0 { return true }
+            // The rest of the rows of U: the same swaps, then divide by the triangle of L.
+            for k in 0..w {
+                let other = (swaps[k] - 1).to_u64()
+                if other != k { for j in 0..r { out.swap(above + k * r + j, above + other * r + j) } }
+            }
+            let square = out[0..above].to_vec()
+            Lapack.trsm(l.trsm, "R", "L", "T", "U", m, n, [1.0], square, n, mut out[above..below], m)
+            // The rows of L: divide by the triangle of U.
+            Lapack.trsm(l.trsm, "L", "U", "T", "N", n, m, [1.0], square, n, mut out[below..places], n)
+        }
+        .Subtract(w, r) => {
+            let (n, m) = ([w.to_i32()], [r.to_i32()])
+            let (above, below) = (w * w, w * (w + r))
+            Lapack.gemm(l.gemm, "N", "N", m, m, n, [-1.0], block[above..below], m, block[below..], n, [1.0], mut out, m)
+        }
+    }
+    true
+}

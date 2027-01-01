@@ -1,0 +1,186 @@
+/// Solving with the transpose of a matrix, from the same factors. Going back through a solve needs this.
+///
+/// `Factors.solve` is a chain of simple steps: `x = E3 E2 E1 b`. The transpose is the same chain backwards, each step
+/// transposed: `x = E1' E2' E3' b`. L and U are stored by rows, so here a row is added to many unknowns at once,
+/// where `solve` sums over a row. As there, blocks of one or two columns have a shorter way: most blocks of a very sparse matrix are so small.
+namespace lu
+
+/// Puts the solution of `A' x = b` in the place of `b`, where `A'` is the transpose of `A`.
+@overflow(wrap)
+pub fn Factors.solve_transposed(mut f: Factors, p: Plan, mut b: [f64]) requires b.len() == p.n {
+    // Put `b` in the order of elimination.
+    for k in 0..p.n { f.x[k] = b[p.perm[k]] }
+    // Forward with the transpose of U, block by block.
+    for d in 0..p.blocks {
+        let (at, w, r) = (p.first[d], p.first[d + 1] - p.first[d], p.rows_at[d + 1] - p.rows_at[d])
+        let step = w + r
+        let u = f.u[p.u_at[d]..p.u_at[d + 1]]
+        let rows = p.rows[p.rows_at[d]..p.rows_at[d + 1]]
+        if w == 1 {
+            let v = f.x[at] * f.inv[at]
+            f.x[at] = v
+            for i in 0..r { f.x[rows[i]] -= u[1 + i] * v }
+            continue
+        }
+        if w == 2 {
+            let one = f.x[at] * f.inv[at]
+            let two = (f.x[at + 1] - u[1] * one) * f.inv[at + 1]
+            f.x[at] = one
+            f.x[at + 1] = two
+            for i in 0..r { f.x[rows[i]] -= u[2 + i] * one + u[step + 2 + i] * two }
+            continue
+        }
+        // First the unknowns of this block.
+        for k in 0..w {
+            let v = f.x[at + k] * f.inv[at + k]
+            f.x[at + k] = v
+            add_row(mut f.x[at + k + 1..at + w], -v, u[k * step + k + 1..k * step + w])
+        }
+        // Then what the other blocks get, from four rows at a time.
+        std.slice.fill(mut f.y[0..r], 0.0)
+        let fours = w - w % 4
+        let k: u64 = 0
+        while k < fours {
+            subtract_rows(mut f.y[0..r], [f.x[at + k], f.x[at + k + 1], f.x[at + k + 2], f.x[at + k + 3]], u[k * step + w..(k + 4) * step], step)
+            k += 4
+        }
+        for k in fours..w { add_row(mut f.y[0..r], -f.x[at + k], u[k * step + w..(k + 1) * step]) }
+        for i in 0..r { f.x[p.rows[p.rows_at[d] + i]] += f.y[i] }
+    }
+    // Backward with the transpose of L, from the last block to the first.
+    for back in 0..p.blocks {
+        let d = p.blocks - 1 - back
+        let (at, w, r) = (p.first[d], p.first[d + 1] - p.first[d], p.rows_at[d + 1] - p.rows_at[d])
+        let step = w + r
+        let l = f.l[p.l_at[d]..p.l_at[d + 1]]
+        let rows = p.rows[p.rows_at[d]..p.rows_at[d + 1]]
+        if w == 1 {
+            let sum = f.x[at]
+            for i in 0..r { sum -= l[i] * f.x[rows[i]] }
+            f.x[at] = sum
+            continue
+        }
+        if w == 2 {
+            let (one, two) = (f.x[at], f.x[at + 1])
+            for i in 0..r {
+                one -= l[2 * i] * f.x[rows[i]]
+                two -= l[2 * i + 1] * f.x[rows[i]]
+            }
+            one -= f.u[p.u_at[d] + step] * two
+            let swapped = f.swap[at] == 1
+            f.x[at] = if swapped { two } else { one }
+            f.x[at + 1] = if swapped { one } else { two }
+            continue
+        }
+        // What the rows below the block add, four at a time.
+        let fours = r - r % 4
+        let i: u64 = 0
+        while i < fours {
+            let by = [f.x[rows[i]], f.x[rows[i + 1]], f.x[rows[i + 2]], f.x[rows[i + 3]]]
+            subtract_rows(mut f.x[at..at + w], by, l[i * w..(i + 4) * w], w)
+            i += 4
+        }
+        for i in fours..r {
+            let v = f.x[rows[i]]
+            add_row(mut f.x[at..at + w], -v, l[i * w..(i + 1) * w])
+        }
+        // Inside the block, last row first.
+        for up in 1..w {
+            let i = w - up
+            let v = f.x[at + i]
+            add_row(mut f.x[at..at + i], -v, f.u[p.u_at[d] + i * step..p.u_at[d] + i * step + i])
+        }
+        // The swaps come last, in the opposite order.
+        for up in 0..w { f.x.swap(at + w - 1 - up, at + f.swap[at + w - 1 - up]) }
+    }
+    // Back to the original order.
+    for k in 0..p.n { b[p.perm[k]] = f.x[k] }
+}
+
+/// `to += by * row`.
+@inline @overflow(wrap)
+priv fn add_row(mut to: [f64], by: f64, row: [f64]) {
+    let n = to.len()
+    let from = row[0..n]
+    for j in 0..n { to[j] = std.f64.fma(by, from[j], to[j]) }
+}
+
+/// `to -= by[0] row0 + by[1] row1 + by[2] row2 + by[3] row3`, where the rows are `step` apart in `rows`.
+@inline @overflow(wrap)
+priv fn subtract_rows(mut to: [f64], by: [f64; 4], rows: [f64], step: u64) {
+    let n = to.len()
+    let r0 = rows[0..n]
+    let r1 = rows[step..step + n]
+    let r2 = rows[2 * step..2 * step + n]
+    let r3 = rows[3 * step..3 * step + n]
+    let (a, b, c, d) = (-by[0], -by[1], -by[2], -by[3])
+    for j in 0..n { to[j] = std.f64.fma(d, r3[j], std.f64.fma(c, r2[j], std.f64.fma(b, r1[j], std.f64.fma(a, r0[j], to[j])))) }
+}
+
+/// Puts the solution of `A' x = b` in the place of `b = re + i im`. `A'` is the transpose; nothing is conjugated. The steps are those of
+/// `Factors.solve_transposed`.
+@overflow(wrap)
+pub fn Complex.solve_transposed(mut f: Complex, p: Plan, mut re: [f64], mut im: [f64]) requires re.len() == p.n && im.len() == p.n {
+    for k in 0..p.n {
+        f.re.x[k] = re[p.perm[k]]
+        f.im.x[k] = im[p.perm[k]]
+    }
+    // Forward with the transpose of U.
+    for d in 0..p.blocks {
+        let (at, w, r) = (p.first[d], p.first[d + 1] - p.first[d], p.rows_at[d + 1] - p.rows_at[d])
+        let step = w + r
+        std.slice.fill(mut f.re.y[0..r], 0.0)
+        std.slice.fill(mut f.im.y[0..r], 0.0)
+        for k in 0..w {
+            let (a, b) = (f.re.x[at + k], f.im.x[at + k])
+            let v = a * f.re.inv[at + k] - b * f.im.inv[at + k]
+            let z = a * f.im.inv[at + k] + b * f.re.inv[at + k]
+            f.re.x[at + k] = v
+            f.im.x[at + k] = z
+            let row = p.u_at[d] + k * step
+            add_complex_row(mut f.re.x[at + k + 1..at + w], mut f.im.x[at + k + 1..at + w], -v, -z, f.re.u[row + k + 1..row + w], f.im.u[row + k + 1..row + w])
+            add_complex_row(mut f.re.y[0..r], mut f.im.y[0..r], -v, -z, f.re.u[row + w..row + step], f.im.u[row + w..row + step])
+        }
+        for i in 0..r {
+            f.re.x[p.rows[p.rows_at[d] + i]] += f.re.y[i]
+            f.im.x[p.rows[p.rows_at[d] + i]] += f.im.y[i]
+        }
+    }
+    // Backward with the transpose of L.
+    for back in 0..p.blocks {
+        let d = p.blocks - 1 - back
+        let (at, w, r) = (p.first[d], p.first[d + 1] - p.first[d], p.rows_at[d + 1] - p.rows_at[d])
+        for i in 0..r {
+            let from = p.rows[p.rows_at[d] + i]
+            let (v, z) = (f.re.x[from], f.im.x[from])
+            let row = p.l_at[d] + i * w
+            add_complex_row(mut f.re.x[at..at + w], mut f.im.x[at..at + w], -v, -z, f.re.l[row..row + w], f.im.l[row..row + w])
+        }
+        for up in 1..w {
+            let i = w - up
+            let (v, z) = (f.re.x[at + i], f.im.x[at + i])
+            let row = p.u_at[d] + i * (w + r)
+            add_complex_row(mut f.re.x[at..at + i], mut f.im.x[at..at + i], -v, -z, f.re.u[row..row + i], f.im.u[row..row + i])
+        }
+        for up in 0..w {
+            let k = w - 1 - up
+            f.re.x.swap(at + k, at + f.re.swap[at + k])
+            f.im.x.swap(at + k, at + f.re.swap[at + k])
+        }
+    }
+    for k in 0..p.n {
+        re[p.perm[k]] = f.re.x[k]
+        im[p.perm[k]] = f.im.x[k]
+    }
+}
+
+/// `to += by * row`, with complex numbers.
+@inline @overflow(wrap)
+priv fn add_complex_row(mut to: [f64], mut to_im: [f64], by: f64, by_im: f64, row: [f64], row_im: [f64]) {
+    let n = to.len()
+    let (a, b) = (row[0..n], row_im[0..n])
+    for j in 0..n {
+        to[j] += by * a[j] - by_im * b[j]
+        to_im[j] += by * b[j] + by_im * a[j]
+    }
+}

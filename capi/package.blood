@@ -1,0 +1,6 @@
+Package {
+    name: "bde_capi"
+    caps: [.Scheduler]
+    deps: [Dep { name: "bde" }, Dep { name: "lu" }]
+    ffi: Ffi { symbols: ["bde_*", "@indirect"] }
+}

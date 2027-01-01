@@ -1,0 +1,171 @@
+/// Solving with one matrix and four, eight or sixteen right sides at once.
+///
+/// A single solve waits for memory and for the last addition of each sum. With more right sides the processor has
+/// enough independent sums to stay busy, and each number of L and U is loaded once for all of them.
+namespace lu
+
+/// Puts the solutions of `A x = b` in the place of the `sides` right sides, 4, 8 or 16: `b[sides * i + c]` is row `i` of side `c`.
+/// `Factors.solve` gives the same but for rounding.
+pub fn Factors.solve_many(mut f: Factors, p: Plan, sides: u64, mut b: [f64]) requires (sides == 4 || sides == 8 || sides == 16) && b.len() == sides * p.n {
+    // The first time, make room.
+    if f.many_x.len() < b.len() {
+        f.many_x = Vec.filled(b.len(), 0.0f64)
+        f.many_y = Vec.filled(sides * p.tallest, 0.0f64)
+    }
+    // Eight sums at once keep the processor busy: as many rows of the matrix as make that many. With these numbers known, the
+    // compiler makes code for each.
+    match sides {
+        4 => solve_rows(1, 4, p, f.u, f.l, f.swap, f.inv, mut f.many_x, mut f.many_y, mut b)
+        8 => solve_rows(2, 4, p, f.u, f.l, f.swap, f.inv, mut f.many_x, mut f.many_y, mut b)
+        _ => solve_rows(4, 2, p, f.u, f.l, f.swap, f.inv, mut f.many_x, mut f.many_y, mut b)
+    }
+}
+
+/// The same for `4 q` right sides, with `many` rows of the matrix at once. A row of the sides is `q` vectors.
+@inline(always) @overflow(wrap)
+priv fn solve_rows(q: u64, many: u64, p: Plan, u: [f64], l: [f64], swap: [u64], inv: [f64], mut x: [f64], mut y: [f64], mut b: [f64]) {
+    // Put `b` in the order of elimination.
+    for k in 0..p.n { copy_row(q, mut x, k, b, p.perm[k]) }
+    // Forward with L, block by block.
+    for d in 0..p.blocks {
+        let (at, w) = (p.first[d], p.first[d + 1] - p.first[d])
+        let rows = p.rows[p.rows_at[d]..p.rows_at[d + 1]]
+        let step = w + rows.len()
+        let mine = u[p.u_at[d]..p.u_at[d + 1]]
+        for k in 0..w { swap_rows(q, mut x, at + k, at + swap[at + k]) }
+        // Solve inside the block.
+        for i in 1..w {
+            let sum = sums(q, 1, mine[i * step..], step, i, x[4 * q * at..], false, rows)
+            subtract(q, mut x, at + i, sum, 0)
+        }
+        // Subtract the result from the rows below the block.
+        let below = l[p.l_at[d]..p.l_at[d + 1]]
+        let i: u64 = 0
+        while i + many <= rows.len() {
+            let sum = sums(q, many, below[i * w..], w, w, x[4 * q * at..], false, rows)
+            for r in 0..many { subtract(q, mut x, rows[i + r], sum, r) }
+            i += many
+        }
+        while i < rows.len() {
+            let sum = sums(q, 1, below[i * w..], w, w, x[4 * q * at..], false, rows)
+            subtract(q, mut x, rows[i], sum, 0)
+            i += 1
+        }
+    }
+    // Backward with U, from the last block to the first.
+    for back in 0..p.blocks {
+        let d = p.blocks - 1 - back
+        let (at, w) = (p.first[d], p.first[d + 1] - p.first[d])
+        let rows = p.rows[p.rows_at[d]..p.rows_at[d + 1]]
+        let step = w + rows.len()
+        let mine = u[p.u_at[d]..p.u_at[d + 1]]
+        // Subtract what the later unknowns add.
+        if rows.len() > 0 {
+            if w <= many { sub_later(q, many, mine[w..], step, w, mut x, at, rows) } else {
+                // They are used several times, so put them next to each other.
+                for i in 0..rows.len() { copy_row(q, mut y, i, x, rows[i]) }
+                sub_near(q, many, mine[w..], step, w, rows.len(), mut x, at, y)
+            }
+        }
+        // Solve inside the block, last row first.
+        for up in 0..w {
+            let k = w - 1 - up
+            if up > 0 {
+                let sum = sums(q, 1, mine[k * step + k + 1..], step, up, x[4 * q * (at + k + 1)..], false, rows)
+                subtract(q, mut x, at + k, sum, 0)
+            }
+            scale(q, mut x, at + k, inv[at + k])
+        }
+    }
+    // Back to the original order.
+    for k in 0..p.n { copy_row(q, mut b, p.perm[k], x, k) }
+}
+
+/// `x -= A x`, for the `count` rows of `x` from `at` on, where `A` multiplies the rows of `x` in the list `rows`.
+@inline(always) @overflow(wrap)
+priv fn sub_later(q: u64, many: u64, a: [f64], step: u64, count: u64, mut x: [f64], at: u64, rows: [u64]) {
+    let i: u64 = 0
+    while i + many <= count {
+        let sum = sums(q, many, a[i * step..], step, rows.len(), x, true, rows)
+        for r in 0..many { subtract(q, mut x, at + i + r, sum, r) }
+        i += many
+    }
+    while i < count {
+        let sum = sums(q, 1, a[i * step..], step, rows.len(), x, true, rows)
+        subtract(q, mut x, at + i, sum, 0)
+        i += 1
+    }
+}
+
+/// `x -= A y`, for the `count` rows of `x` from `at` on, and the first `width` rows of `y`.
+@inline(always) @overflow(wrap)
+priv fn sub_near(q: u64, many: u64, a: [f64], step: u64, count: u64, width: u64, mut x: [f64], at: u64, y: [f64]) {
+    let i: u64 = 0
+    while i + many <= count {
+        let sum = sums(q, many, a[i * step..], step, width, y, false, [])
+        for r in 0..many { subtract(q, mut x, at + i + r, sum, r) }
+        i += many
+    }
+    while i < count {
+        let sum = sums(q, 1, a[i * step..], step, width, y, false, [])
+        subtract(q, mut x, at + i, sum, 0)
+        i += 1
+    }
+}
+
+/// `A x` for `many` rows of `a`, which are `step` apart and have `width` numbers: `q` vectors for each row, at most eight in all.
+/// Number `j` multiplies row `j` of `x`, or row `rows[j]` if `listed`.
+@inline(always) @overflow(wrap)
+priv fn sums(q: u64, many: u64, a: [f64], step: u64, width: u64, x: [f64], listed: bool, rows: [u64]) -> [simd<f64, 4>; 8] {
+    let sums = [std.simd.f64x4.splat(0.0); 8]
+    for j in 0..width {
+        let from = 4 * q * (if listed { rows[j] } else { j })
+        let row = x[from..from + 4 * q]
+        for r in 0..many {
+            let by = std.simd.f64x4.splat(a[r * step + j])
+            for s in 0..q { sums[q * r + s] = std.simd.f64x4.fma(by, load(row, s), sums[q * r + s]) }
+        }
+    }
+    sums
+}
+
+// In all of these, a row of `q` vectors is cut out first: its bounds are checked once, not for each vector.
+@inline(always) @overflow(wrap)
+priv fn load(row: [f64], s: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(row, 4 * s) }
+@inline(always) @overflow(wrap)
+priv fn store(mut row: [f64], s: u64, x: simd<f64, 4>) { std.simd.f64x4.store_slice(x, mut row, 4 * s) }
+
+@inline(always) @overflow(wrap)
+priv fn copy_row(q: u64, mut to: [f64], i: u64, from: [f64], k: u64) {
+    let (at, old) = (4 * q * i, 4 * q * k)
+    let source = from[old..old + 4 * q]
+    for s in 0..q { store(mut to[at..at + 4 * q], s, load(source, s)) }
+}
+/// Row `i` of `from` minus row `r` of `sums`.
+@inline(always) @overflow(wrap)
+priv fn subtract(q: u64, mut from: [f64], i: u64, sums: [simd<f64, 4>; 8], r: u64) {
+    let at = 4 * q * i
+    for s in 0..q {
+        let left = load(from[at..at + 4 * q], s) - sums[q * r + s]
+        store(mut from[at..at + 4 * q], s, left)
+    }
+}
+@inline(always) @overflow(wrap)
+priv fn scale(q: u64, mut x: [f64], i: u64, by: f64) {
+    let at = 4 * q * i
+    for s in 0..q {
+        let scaled = load(x[at..at + 4 * q], s) * std.simd.f64x4.splat(by)
+        store(mut x[at..at + 4 * q], s, scaled)
+    }
+}
+@inline(always) @overflow(wrap)
+priv fn swap_rows(q: u64, mut x: [f64], i: u64, k: u64) {
+    if i == k { return }
+    let (a, b) = (4 * q * i, 4 * q * k)
+    for s in 0..q {
+        let first = load(x[a..a + 4 * q], s)
+        let second = load(x[b..b + 4 * q], s)
+        store(mut x[a..a + 4 * q], s, second)
+        store(mut x[b..b + 4 * q], s, first)
+    }
+}

@@ -1,0 +1,422 @@
+/// Sensitivities against exact solutions, with events and doses whose times depend on the parameters.
+namespace bde
+
+/// The columns of `exact` at `p`, by central differences. `exact` is a formula, so they are good to about 1e-9.
+priv fn columns_of(exact: ([f64]) -> f64, p: [f64]) -> Vec<f64> {
+    let all = Vec.with_capacity<f64>(p.len())
+    for j in 0..p.len() {
+        let q = p.to_vec()
+        let h = 1e-5 * p[j].abs().max(0.1)
+        q[j] = p[j] + h
+        let up = exact(q)
+        q[j] = p[j] - h
+        all.push((up - exact(q)) / (2.0 * h))
+    }
+    all
+}
+
+/// Solves from 0 to `t1` for the state and its columns, which start at `y`. Saves them at `times`.
+priv fn run_with_columns<P: Problem>(method: Method, move p: P, mut y: [f64], t1: f64, tol: f64, times: [f64]) -> (Report, Vec<f64>) {
+    let w = Stiff.new(p)
+    let saves = Saves.at(times)
+    let r = integrate(method, mut p, mut y, 0.0, t1, Options { rtol: tol, atol: tol }, mut w, mut saves)
+    (r, saves.states.clone())
+}
+
+/// One compartment: `y' = rate [t < stop] - k y`, `y(0) = start`, and a dose `100 fraction` at the time `lag`.
+/// The parameters are k, rate, stop, lag, fraction and start.
+priv struct Infusion { p: Vec<f64>, runs: bool, given: bool }
+priv fn Infusion.new(p: [f64]) -> Infusion { Infusion { p: p.to_vec(), runs: true, given: false } }
+impl Problem for Infusion {
+    fn size(p: Infusion) -> u64 { 1 }
+    fn rhs(mut p: Infusion, t: f64, y: [f64], mut out: [f64]) { out[0] = (if p.runs { p.p[1] } else { 0.0 }) - p.p[0] * y[0] }
+    fn jacobian(mut p: Infusion, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = -p.p[0]
+        true
+    }
+    fn autonomous(p: Infusion) -> bool { true }
+    fn curve(mut p: Infusion, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool { true }
+    fn curve_parameter_pattern(p: Infusion) -> Pattern { Pattern { starts: [0, 1, 1, 1, 1, 1, 1], rows: [0] } }
+    fn curve_by_parameters(mut p: Infusion, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool {
+        out[0] = -k[0]
+        true
+    }
+    fn events(p: Infusion) -> u64 { 1 }
+    fn event(mut p: Infusion, t: f64, y: [f64], mut out: [f64]) { out[0] = t - p.p[2] }
+    fn on_event(mut p: Infusion, i: u64, t: f64, mut y: [f64]) -> bool {
+        p.runs = false
+        true
+    }
+    fn memory_size(p: Infusion) -> Option<u64> { .Some(1) }
+    fn memory(p: Infusion, mut out: [f64]) { out[0] = if p.runs { 1.0 } else { 0.0 } }
+    fn recall(mut p: Infusion, from: [f64]) { p.runs = from[0] > 0.0 }
+    fn next_stop(p: Infusion, t: f64) -> f64 { if p.given { std.f64.INFINITY } else { p.p[3] } }
+    fn on_stop(mut p: Infusion, t: f64, mut y: [f64]) {
+        y[0] += 100.0 * p.p[4]
+        p.given = true
+    }
+
+    fn parameters(p: Infusion) -> u64 { 6 }
+    fn parameter(p: Infusion, j: u64) -> f64 { p.p[j] }
+    fn parameter_pattern(p: Infusion) -> Pattern { Pattern { starts: [0, 1, 2, 2, 2, 2, 2], rows: [0, 0] } }
+    fn by_parameters(mut p: Infusion, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = -y[0]
+        out[1] = if p.runs { 1.0 } else { 0.0 }
+        true
+    }
+    fn event_slope(mut p: Infusion, i: u64, t: f64, y: [f64], mut out: [f64]) {
+        std.slice.fill(mut out, 0.0)
+        out[0] = 1.0
+        out[2 + 2] = -1.0
+    }
+    fn stop_slope(mut p: Infusion, t: f64, mut out: [f64]) { out[3] = 1.0 }
+    fn after_stop(mut p: Infusion, t: f64, y: [f64], shift: [f64], mut columns: [f64]) { columns[4] += 100.0 }
+    fn back_stop(mut p: Infusion, i: u64, t: f64, y: [f64], mut by: [f64], mut gradient: [f64]) -> f64 {
+        gradient[4] += 100.0 * by[0]
+        0.0
+    }
+}
+
+priv fn infusion_exact(t: f64, p: [f64]) -> f64 {
+    let k = p[0]
+    let y = p[5] * (-k * t).exp() + p[1] / k * (1.0 - (-k * t.min(p[2])).exp()) * (-k * (t - p[2]).max(0.0)).exp()
+    if t > p[3] { y + 100.0 * p[4] * (-k * (t - p[3])).exp() } else { y }
+}
+
+test "sensitivities with a lag time, and with an infusion that ends at a parameter" {
+    let times: Vec<f64> = [0.5, 1.3, 2.7, 4.0]
+    // The dose during the infusion, after it, and at the very moment it ends.
+    for (stop, lag) in [(2.0f64, 1.0f64), (1.0, 2.0), (1.0, 1.0)] {
+        let p: Vec<f64> = [0.7, 30.0, stop, lag, 0.4, 5.0]
+        for tol in [1e-5f64, 1e-8] {
+            let y: Vec<f64> = [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+            let (r, saved) = run_with_columns(.Bdf, Infusion.new(p), mut y, 4.0, tol, times)
+            assert r.status == .Success
+            for i in 0..times.len() {
+                let t = times[i]
+                assert (saved[7 * i] - infusion_exact(t, p)).abs() < 3e3 * tol
+                let exact = columns_of({ q => infusion_exact(t, q) }, p)
+                for j in 0u64..6 { assert (saved[7 * i + 1 + j] - exact[j]).abs() * p[j] < 3e3 * tol + 1e-7 }
+            }
+        }
+    }
+}
+
+/// `y' = -k y` from 2. Each time it falls to `low`, it becomes `b y + d`. The parameters are k, low, b and d.
+priv struct Refill { p: Vec<f64>, count: u64 }
+impl Problem for Refill {
+    fn size(p: Refill) -> u64 { 1 }
+    fn rhs(mut p: Refill, t: f64, y: [f64], mut out: [f64]) { out[0] = -p.p[0] * y[0] }
+    fn jacobian(mut p: Refill, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = -p.p[0]
+        true
+    }
+    fn autonomous(p: Refill) -> bool { true }
+    fn curve(mut p: Refill, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool { true }
+    fn curve_parameter_pattern(p: Refill) -> Pattern { Pattern { starts: [0, 1, 1, 1, 1], rows: [0] } }
+    fn curve_by_parameters(mut p: Refill, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool {
+        out[0] = -k[0]
+        true
+    }
+    fn events(p: Refill) -> u64 { 1 }
+    fn event(mut p: Refill, t: f64, y: [f64], mut out: [f64]) { out[0] = y[0] - p.p[1] }
+    fn crossing(p: Refill, i: u64) -> Crossing { .Down }
+    fn on_event(mut p: Refill, i: u64, t: f64, mut y: [f64]) -> bool {
+        p.count += 1
+        y[0] = p.p[2] * y[0] + p.p[3]
+        true
+    }
+    fn memory_size(p: Refill) -> Option<u64> { .Some(0) }
+
+    fn parameters(p: Refill) -> u64 { 4 }
+    fn parameter(p: Refill, j: u64) -> f64 { p.p[j] }
+    fn parameter_pattern(p: Refill) -> Pattern { Pattern { starts: [0, 1, 1, 1, 1], rows: [0] } }
+    fn by_parameters(mut p: Refill, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = -y[0]
+        true
+    }
+    fn event_slope(mut p: Refill, i: u64, t: f64, y: [f64], mut out: [f64]) {
+        std.slice.fill(mut out, 0.0)
+        out[1] = 1.0
+        out[2 + 1] = -1.0
+    }
+    fn after_event(mut p: Refill, i: u64, t: f64, y: [f64], shift: [f64], mut columns: [f64]) {
+        for j in 0u64..4 { columns[j] *= p.p[2] }
+        columns[2] += y[0]
+        columns[3] += 1.0
+    }
+    fn back_event(mut p: Refill, i: u64, t: f64, y: [f64], mut by: [f64], mut gradient: [f64]) -> f64 {
+        gradient[2] += by[0] * y[0]
+        gradient[3] += by[0]
+        by[0] *= p.p[2]
+        0.0
+    }
+}
+
+priv fn refill_exact(t: f64, p: [f64]) -> f64 {
+    let (y, left) = (2.0f64, t)
+    while y * (-p[0] * left).exp() < p[1] {
+        left -= (y / p[1]).ln() / p[0]
+        y = p[2] * p[1] + p[3]
+    }
+    y * (-p[0] * left).exp()
+}
+
+test "sensitivities with events that the state causes" {
+    let p: Vec<f64> = [0.9, 0.5, 1.5, 0.8]
+    let times: Vec<f64> = [1.0, 2.2, 5.0]
+    let y: Vec<f64> = [2.0, 0.0, 0.0, 0.0, 0.0]
+    let model = Refill { p: p.clone(), count: 0 }
+    let (r, saved) = run_with_columns(.Bdf, move model, mut y, 5.0, 1e-8, times)
+    assert r.status == .Success
+    assert r.events == 3
+    for i in 0..times.len() {
+        let exact = columns_of({ q => refill_exact(times[i], q) }, p)
+        assert (saved[5 * i] - refill_exact(times[i], p)).abs() < 1e-5
+        for j in 0u64..4 { assert (saved[5 * i + 1 + j] - exact[j]).abs() < 1e-5 }
+    }
+}
+
+/// `y' = p (y - 1)`, and its start is the parameter. From 1 it never moves, but the column grows like `exp(p t)`.
+@derive(Copy)
+priv struct Quiet { p: f64 }
+impl Problem for Quiet {
+    fn size(p: Quiet) -> u64 { 1 }
+    fn rhs(mut p: Quiet, t: f64, y: [f64], mut out: [f64]) { out[0] = p.p * (y[0] - 1.0) }
+    fn jacobian(mut p: Quiet, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = p.p
+        true
+    }
+    fn autonomous(p: Quiet) -> bool { true }
+    fn curve(mut p: Quiet, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool { true }
+    fn curve_by_parameters(mut p: Quiet, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool { true }
+    fn parameters(p: Quiet) -> u64 { 1 }
+    fn parameter_pattern(p: Quiet) -> Pattern { Pattern { starts: [0, 0], rows: [] } }
+    fn by_parameters(mut p: Quiet, t: f64, y: [f64], mut out: [f64]) -> bool { true }
+}
+
+test "the error of the columns counts, even if the state does not move" {
+    let y: Vec<f64> = [1.0, 1.0]
+    let (r, _) = run_with_columns(.Bdf, Quiet { p: 1.0 }, mut y, 10.0, 1e-8, [])
+    assert r.status == .Success
+    assert y[0] == 1.0
+    assert (y[1] / 10.0f64.exp() - 1.0).abs() < 1e-5
+}
+
+/// `y' = 1`, with an event function `(t - 1)^3`, which has no slope where it is zero.
+@derive(Copy)
+priv struct Flat { knows: bool }
+impl Problem for Flat {
+    fn size(p: Flat) -> u64 { 1 }
+    fn rhs(mut p: Flat, t: f64, y: [f64], mut out: [f64]) { out[0] = 1.0 }
+    fn jacobian(mut p: Flat, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = 0.0
+        true
+    }
+    fn events(p: Flat) -> u64 { 1 }
+    fn event(mut p: Flat, t: f64, y: [f64], mut out: [f64]) { out[0] = (t - 1.0) * (t - 1.0) * (t - 1.0) }
+    fn parameters(p: Flat) -> u64 { 1 }
+    fn parameter_pattern(p: Flat) -> Pattern { Pattern { starts: [0, 0], rows: [] } }
+    fn by_parameters(mut p: Flat, t: f64, y: [f64], mut out: [f64]) -> bool { p.knows }
+    fn event_slope(mut p: Flat, i: u64, t: f64, y: [f64], mut out: [f64]) {
+        out[0] = 3.0 * (t - 1.0) * (t - 1.0)
+        out[1] = 0.0
+        out[2] = 1.0
+    }
+}
+
+/// y' = t - p y at p = 1. Gives its second derivatives and df/dt only if asked to.
+priv struct Partly {
+    curves: bool
+    slope: bool
+}
+
+impl Problem for Partly {
+    fn size(p: Partly) -> u64 { 1 }
+    fn rhs(mut p: Partly, t: f64, y: [f64], mut out: [f64]) { out[0] = t - y[0] }
+    fn jacobian(mut p: Partly, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = -1.0
+        true
+    }
+    fn time_slope(mut p: Partly, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = 1.0
+        p.slope
+    }
+    fn parameters(p: Partly) -> u64 { 1 }
+    fn parameter_pattern(p: Partly) -> Pattern { Pattern.full(1) }
+    fn by_parameters(mut p: Partly, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = -y[0]
+        true
+    }
+    fn curve(mut p: Partly, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool { p.curves }
+    fn curve_parameter_pattern(p: Partly) -> Pattern { Pattern.full(1) }
+    fn curve_by_parameters(mut p: Partly, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool {
+        out[0] = -k[0]
+        p.curves
+    }
+}
+
+test "a Rosenbrock method needs second derivatives and df/dt, forward and back" {
+    for (curves, slope) in [(true, true), (false, true), (true, false)] {
+        let wanted: Status = if curves && slope { .Success } else { .NoSensitivities }
+        let y: Vec<f64> = [1.0, 0.0]
+        let (r, _) = run_with_columns(.Rodas5P, Partly { curves, slope }, mut y, 1.0, 1e-6, [])
+        assert r.status == wanted
+        let p = Partly { curves, slope }
+        let w = Stiff.new(p)
+        let save = Saves.recorded([1.0])
+        let y: Vec<f64> = [1.0]
+        assert integrate(.Rodas5P, mut p, mut y, 0.0, 1.0, Options {}, mut w, mut save).status == wanted
+        // Without derivatives it needs neither.
+        let y: Vec<f64> = [1.0]
+        let save = Saves.none()
+        assert integrate(.Rodas5P, mut p, mut y, 0.0, 1.0, Options {}, mut w, mut save).status == .Success
+    }
+}
+
+test "what cannot have sensitivities says so" {
+    let y: Vec<f64> = [0.0, 1.0]
+    let (r, _) = run_with_columns(.Bdf, Flat { knows: true }, mut y, 2.0, 1e-6, [])
+    assert r.status == .NoDerivative
+    y = [0.0, 1.0]
+    let (r, _) = run_with_columns(.Bdf, Flat { knows: false }, mut y, 2.0, 1e-6, [])
+    assert r.status == .NoSensitivities
+    // It has no second derivatives.
+    y = [0.0, 1.0]
+    let (r, _) = run_with_columns(.Rodas5P, Flat { knows: true }, mut y, 2.0, 1e-6, [])
+    assert r.status == .NoSensitivities
+    // Two columns, for one parameter.
+    y = [0.0, 1.0, 1.0]
+    let (r, _) = run_with_columns(.Bdf, Flat { knows: true }, mut y, 2.0, 1e-6, [])
+    assert r.status == .BadInput
+}
+
+/// Robertson's reactions; the parameters are the three rate constants.
+@derive(Copy)
+priv struct Rates { k: [f64; 3] }
+impl Problem for Rates {
+    fn size(p: Rates) -> u64 { 3 }
+    fn rhs(mut p: Rates, t: f64, y: [f64], mut out: [f64]) {
+        let (a, b, c) = (p.k[0] * y[0], p.k[1] * y[1] * y[2], p.k[2] * y[1] * y[1])
+        out[0] = b - a
+        out[1] = a - b - c
+        out[2] = c
+    }
+    fn jacobian(mut p: Rates, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = -p.k[0]
+        out[1] = p.k[0]
+        out[2] = 0.0
+        out[3] = p.k[1] * y[2]
+        out[5] = 2.0 * p.k[2] * y[1]
+        out[4] = -out[3] - out[5]
+        out[6] = p.k[1] * y[1]
+        out[7] = -out[6]
+        out[8] = 0.0
+        true
+    }
+    fn autonomous(p: Rates) -> bool { true }
+    fn curve_pattern(p: Rates) -> Pattern { Pattern { starts: [0, 0, 3, 5], rows: [0, 1, 2, 0, 1] } }
+    fn curve(mut p: Rates, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool {
+        out[0] = p.k[1] * k[2]
+        out[2] = 2.0 * p.k[2] * k[1]
+        out[1] = -out[0] - out[2]
+        out[3] = p.k[1] * k[1]
+        out[4] = -out[3]
+        true
+    }
+    fn curve_parameter_pattern(p: Rates) -> Pattern { p.parameter_pattern() }
+    fn curve_by_parameters(mut p: Rates, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool {
+        let (a, b, c) = (k[0], k[1] * y[2] + y[1] * k[2], 2.0 * y[1] * k[1])
+        out[0] = -a
+        out[1] = a
+        out[2] = b
+        out[3] = -b
+        out[4] = -c
+        out[5] = c
+        true
+    }
+    fn parameters(p: Rates) -> u64 { 3 }
+    fn parameter(p: Rates, j: u64) -> f64 { p.k[j] }
+    fn parameter_pattern(p: Rates) -> Pattern { Pattern { starts: [0, 2, 4, 6], rows: [0, 1, 0, 1, 1, 2] } }
+    fn by_parameters(mut p: Rates, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = -y[0]
+        out[1] = y[0]
+        out[2] = y[1] * y[2]
+        out[3] = -y[1] * y[2]
+        out[4] = -y[1] * y[1]
+        out[5] = y[1] * y[1]
+        true
+    }
+}
+
+test "a stiff problem, against small changes of the parameters" {
+    let k = [0.04f64, 1e4, 3e7]
+    let y: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let (r, _) = run_with_columns(.Bdf, Rates { k }, mut y, 400.0, 1e-9, [])
+    assert r.status == .Success
+    for j in 0u64..3 {
+        let ends = Vec.new<Vec<f64>>()
+        for way in [1.0f64, -1.0] {
+            let q = k
+            q[j] *= 1.0 + 1e-3 * way
+            let z: Vec<f64> = [1.0, 0.0, 0.0]
+            let _ = run_with_columns(.Bdf, Rates { k: q }, mut z, 400.0, 1e-12, [])
+            ends.push(move z)
+        }
+        for i in 0u64..3 {
+            let slope = (ends[0][i] - ends[1][i]) / 2e-3
+            assert (y[3 * (j + 1) + i] * k[j] - slope).abs() < 1e-6
+        }
+    }
+}
+
+test "sensitivities backwards in time" {
+    let y: Vec<f64> = [2.0, 1.0]
+    let (r, _) = run_with_columns(.Bdf, Quiet { p: 1.0 }, mut y, -3.0, 1e-9, [])
+    assert r.status == .Success
+    assert (y[0] - 1.0 - (-3.0f64).exp()).abs() < 1e-6
+    assert (y[1] - (-3.0f64).exp()).abs() < 1e-6
+}
+
+priv fn numbered(i: u64) -> (Infusion, Vec<f64>) { (Infusion.new([0.7, 30.0 + i.to_f64(), 2.0, 1.0, 0.4, 5.0]), Vec.filled(7, 0.0f64)) }
+
+test "sensitivities in a batch are those of single solves" {
+    let o = Options { rtol: 1e-6, atol: 1e-6 }
+    let w = Stiff.new(numbered(0).0)
+    provide { std.tasks.PoolTasks } {
+        // 64 systems with Rodas5P would go into SIMD lanes without their columns.
+        for (method, count) in [(Method.Bdf, 9u64), (.Rodas5P, 64)] {
+            let all = solve_batch(method, count, { i => numbered(i) }, 0.0, 4.0, o, mut w, [1.0, 3.0])
+            for i in 0..count {
+                let (p, y) = numbered(i)
+                let saves = Saves.at([1.0, 3.0])
+                let mine = Stiff.new(p)
+                let r = integrate(method, mut p, mut y, 0.0, 4.0, o, mut mine, mut saves)
+                assert r.status == .Success
+                assert all[i].report.accepted == r.accepted
+                assert all[i].y == y
+                assert all[i].saves.states == saves.states
+            }
+        }
+    }
+}
+
+test "after a solve with sensitivities, every method can solve without them" {
+    let p = Rates { k: [0.04, 1e4, 3e7] }
+    let o = Options { rtol: 1e-6, atol: 1e-9 }
+    let none = Saves.none()
+    for method in ALL {
+        let used = Stiff.new(p)
+        let long = Vec.filled(12, 0.0f64)
+        long[0] = 1.0
+        assert integrate(.Bdf, mut p, mut long, 0.0, 1.0, o, mut used, mut none).status == .Success
+        // The same result as with new memory.
+        let y: Vec<f64> = [1.0, 0.0, 0.0]
+        let z = y.clone()
+        let new = Stiff.new(p)
+        let r = integrate(method, mut p, mut y, 0.0, 1.0, o, mut used, mut none)
+        assert r.status == .Success
+        assert r.accepted == integrate(method, mut p, mut z, 0.0, 1.0, o, mut new, mut none).accepted
+        assert y == z
+    }
+}

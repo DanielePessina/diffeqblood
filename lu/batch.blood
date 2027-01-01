@@ -1,0 +1,245 @@
+/// Four matrices with one pattern, factored at once: each SIMD lane holds one of them.
+///
+/// Every number below is four numbers side by side, so nothing is lost to short rows. Rows are never
+/// swapped, as the four matrices would want different swaps: `solve` needs a check, or Newton's own.
+namespace lu
+
+pub const LANES: u64 = 4
+
+pub struct Batch {
+    u: Vec<f64>
+    l: Vec<f64>
+    s: Vec<f64>
+    inv: Vec<f64>
+    x: Vec<f64>
+    a: Vec<f64>
+    b: Vec<f64>
+}
+
+pub fn Batch.new(p: Plan) -> Batch {
+    Batch {
+        u: Vec.filled(LANES * p.u_at[p.blocks], 0.0)
+        l: Vec.filled(LANES * p.l_at[p.blocks], 0.0)
+        s: Vec.filled(LANES * p.s_len, 0.0)
+        inv: Vec.filled(LANES * p.n, 0.0)
+        x: Vec.filled(LANES * p.n, 0.0)
+        a: Vec.filled(LANES * PANEL * p.tallest, 0.0)
+        b: Vec.filled(LANES * PANEL * p.tallest, 0.0)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn get(a: [f64], i: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(a, LANES * i) }
+@inline(always) @overflow(wrap)
+priv fn put(mut a: [f64], i: u64, x: simd<f64, 4>) { std.simd.f64x4.store_slice(x, mut a, LANES * i) }
+
+@inline(always) @overflow(wrap)
+priv fn add(mut a: [f64], i: u64, x: simd<f64, 4>) {
+    let sum = get(a, i) + x
+    put(mut a, i, sum)
+}
+
+@inline @overflow(wrap)
+priv fn lane_scatter(mut row: [f64], s: [f64], from: u64, into: [u64], n: u64) {
+    for j in 0..n { add(mut row, into[j], get(s, from + j)) }
+}
+
+/// Factors four matrices. Number `e` of matrix `m` is `a[4 e + m]`. For each, false if a pivot is zero or not finite.
+@overflow(wrap)
+pub fn Batch.factor(mut f: Batch, p: Plan, a: [f64]) -> [bool; 4] requires a.len() == LANES * p.entries {
+    let u_len = p.u_at[p.blocks]
+    for b in 0..p.blocks {
+        let (w, r) = (p.first[b + 1] - p.first[b], p.rows_at[b + 1] - p.rows_at[b])
+        let (u0, l0, s0) = (p.u_at[b], p.l_at[b], p.s_at[b])
+        let step = w + r
+        // Start from zeros.
+        std.slice.fill(mut f.u[LANES * u0..LANES * (u0 + w * step)], 0.0)
+        std.slice.fill(mut f.l[LANES * l0..LANES * (l0 + r * w)], 0.0)
+        std.slice.fill(mut f.s[LANES * s0..LANES * (s0 + r * r)], 0.0)
+        // Put in the entries of the matrices.
+        for e in p.entry_at[b]..p.entry_at[b + 1] {
+            let x = get(a, p.from[e])
+            if p.to[e] < u_len { put(mut f.u, p.to[e], x) } else { put(mut f.l, p.to[e] - u_len, x) }
+        }
+        // Add what each child block left.
+        for k in p.kids_at[b]..p.kids_at[b + 1] {
+            let c = p.kids[k]
+            let into = p.into[p.rows_at[c]..p.rows_at[c + 1]]
+            let rc = into.len()
+            let m: u64 = 0
+            while m < rc && into[m] < w { m += 1 }
+            for i in 0..rc {
+                let from = p.s_at[c] + i * rc
+                if i < m {
+                    lane_scatter(mut f.u[LANES * (u0 + into[i] * step)..LANES * (u0 + into[i] * step + step)], f.s, from, into, rc)
+                } else {
+                    let row = into[i] - w
+                    if m > 0 { lane_scatter(mut f.l[LANES * (l0 + row * w)..LANES * (l0 + row * w + w)], f.s, from, into, m) }
+                    for j in m..rc {
+                        let x = get(f.s, from + j)
+                        add(mut f.s, s0 + row * r + into[j] - w, x)
+                    }
+                }
+            }
+        }
+        // Eliminate the columns, one panel after another.
+        let k0: u64 = 0
+        while k0 < w {
+            let k1 = std.num.min(k0 + PANEL, w)
+            for k in k0..k1 {
+                // One over the pivot, which is taken as it is.
+                let inv = std.simd.f64x4.splat(1.0) / get(f.u, u0 + k * step + k)
+                put(mut f.inv, p.first[b] + k, inv)
+                // The rest of the panel: rows up to `k1` whole, the others only its columns.
+                for i in k + 1..w {
+                    let by = get(f.u, u0 + i * step + k) * inv
+                    put(mut f.u, u0 + i * step + k, by)
+                    for j in k + 1..(if i < k1 { step } else { k1 }) {
+                        let x = std.simd.f64x4.fma(-by, get(f.u, u0 + k * step + j), get(f.u, u0 + i * step + j))
+                        put(mut f.u, u0 + i * step + j, x)
+                    }
+                }
+                // The rows below the block.
+                for i in 0..r {
+                    let by = get(f.l, l0 + i * w + k) * inv
+                    put(mut f.l, l0 + i * w + k, by)
+                    for j in k + 1..k1 { add(mut f.l, l0 + i * w + j, -by * get(f.u, u0 + k * step + j)) }
+                }
+            }
+            // Update the columns after the panel: U, then L.
+            let depth = k1 - k0
+            if k1 < w {
+                // `u` holds both factors and the result, so the factors are copied out first.
+                let n = step - k1
+                let m = w - k1
+                for i in 0..m {
+                    let from = LANES * (u0 + (k1 + i) * step + k0)
+                    copy(mut f.a, LANES * i * depth, f.u, from, LANES * depth)
+                }
+                for q in 0..depth {
+                    let from = LANES * (u0 + (k0 + q) * step + k1)
+                    copy(mut f.b, LANES * q * n, f.u, from, LANES * n)
+                }
+                lane_rows(mut f.u, u0 + k1 * step + k1, step, f.a, 0, depth, f.b, 0, n, m, depth, n)
+                for i in 0..r { copy(mut f.a, LANES * i * depth, f.l, LANES * (l0 + i * w + k0), LANES * depth) }
+                lane_rows(mut f.l, l0 + k1, w, f.a, 0, depth, f.b, 0, n, r, depth, w - k1)
+            }
+            k0 = k1
+        }
+        // What is left for the parent block: subtract L times U.
+        lane_rows(mut f.s, s0, r, f.l, l0, w, f.u, u0 + w, step, r, w, r)
+    }
+    // A matrix is fine if all its pivots were.
+    let good = [true; 4]
+    for k in 0..p.n { for m in 0..LANES { if !f.inv[LANES * k + m].is_finite() { good[m] = false } } }
+    good
+}
+
+@inline @overflow(wrap)
+priv fn copy(mut to: [f64], at: u64, from: [f64], start: u64, n: u64) {
+    let k: u64 = 0
+    while k < n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(from, start + k), mut to, at + k)
+        k += LANES
+    }
+}
+
+/// `C -= A B`, two rows and four columns at a time.
+@overflow(wrap)
+priv fn lane_rows(mut c: [f64], c0: u64, cs: u64, a: [f64], a0: u64, as_: u64, b: [f64], b0: u64, bs: u64, m: u64, k: u64, n: u64) {
+    let i: u64 = 0
+    while i < m {
+        let pair = i + 2 <= m
+        let j: u64 = 0
+        // Tiles of two rows and four columns.
+        while pair && j + 4 <= n {
+            let at = c0 + i * cs + j
+            let x0 = get(c, at)
+            let x1 = get(c, at + 1)
+            let x2 = get(c, at + 2)
+            let x3 = get(c, at + 3)
+            let y0 = get(c, at + cs)
+            let y1 = get(c, at + cs + 1)
+            let y2 = get(c, at + cs + 2)
+            let y3 = get(c, at + cs + 3)
+            let ra = a[LANES * (a0 + i * as_)..LANES * (a0 + i * as_ + k)]
+            let rb = a[LANES * (a0 + (i + 1) * as_)..LANES * (a0 + (i + 1) * as_ + k)]
+            for q in 0..k {
+                let v = b[LANES * (b0 + q * bs + j)..LANES * (b0 + q * bs + j + 4)]
+                let s = -get(ra, q)
+                let t = -get(rb, q)
+                let v0 = get(v, 0)
+                let v1 = get(v, 1)
+                let v2 = get(v, 2)
+                let v3 = get(v, 3)
+                x0 = std.simd.f64x4.fma(s, v0, x0)
+                x1 = std.simd.f64x4.fma(s, v1, x1)
+                x2 = std.simd.f64x4.fma(s, v2, x2)
+                x3 = std.simd.f64x4.fma(s, v3, x3)
+                y0 = std.simd.f64x4.fma(t, v0, y0)
+                y1 = std.simd.f64x4.fma(t, v1, y1)
+                y2 = std.simd.f64x4.fma(t, v2, y2)
+                y3 = std.simd.f64x4.fma(t, v3, y3)
+            }
+            put(mut c, at, x0)
+            put(mut c, at + 1, x1)
+            put(mut c, at + 2, x2)
+            put(mut c, at + 3, x3)
+            put(mut c, at + cs, y0)
+            put(mut c, at + cs + 1, y1)
+            put(mut c, at + cs + 2, y2)
+            put(mut c, at + cs + 3, y3)
+            j += 4
+        }
+        let high: u64 = if pair { 2 } else { 1 }
+        // The columns or the row left at the edge.
+        for y in 0..high {
+            for z in j..n {
+                let x = get(c, c0 + (i + y) * cs + z)
+                for q in 0..k { x = std.simd.f64x4.fma(-get(a, a0 + (i + y) * as_ + q), get(b, b0 + q * bs + z), x) }
+                put(mut c, c0 + (i + y) * cs + z, x)
+            }
+        }
+        i += high
+    }
+}
+
+/// Solves with four right sides, one for each matrix, laid out like the matrices.
+@overflow(wrap)
+pub fn Batch.solve(mut f: Batch, p: Plan, mut b: [f64]) requires b.len() == LANES * p.n {
+    // Put `b` in the order of elimination.
+    for k in 0..p.n { put(mut f.x, k, get(b, p.perm[k])) }
+    // Forward with L, block by block.
+    for d in 0..p.blocks {
+        let (at, w, r) = (p.first[d], p.first[d + 1] - p.first[d], p.rows_at[d + 1] - p.rows_at[d])
+        // Solve inside the block.
+        for i in 1..w {
+            let x = get(f.x, at + i)
+            for j in 0..i { x = std.simd.f64x4.fma(-get(f.u, p.u_at[d] + i * (w + r) + j), get(f.x, at + j), x) }
+            put(mut f.x, at + i, x)
+        }
+        // Subtract the result from the rows below the block.
+        for i in 0..r {
+            let to = p.rows[p.rows_at[d] + i]
+            let x = get(f.x, to)
+            for j in 0..w { x = std.simd.f64x4.fma(-get(f.l, p.l_at[d] + i * w + j), get(f.x, at + j), x) }
+            put(mut f.x, to, x)
+        }
+    }
+    // Backward with U, from the last block to the first.
+    for back in 0..p.blocks {
+        let d = p.blocks - 1 - back
+        let (at, w, r) = (p.first[d], p.first[d + 1] - p.first[d], p.rows_at[d + 1] - p.rows_at[d])
+        // Solve inside the block, last row first.
+        for up in 0..w {
+            let k = w - 1 - up
+            let row = p.u_at[d] + k * (w + r)
+            let x = get(f.x, at + k)
+            for j in k + 1..w { x = std.simd.f64x4.fma(-get(f.u, row + j), get(f.x, at + j), x) }
+            for j in 0..r { x = std.simd.f64x4.fma(-get(f.u, row + w + j), get(f.x, p.rows[p.rows_at[d] + j]), x) }
+            put(mut f.x, at + k, x * get(f.inv, at + k))
+        }
+    }
+    // Back to the original order.
+    for k in 0..p.n { put(mut b, p.perm[k], get(f.x, k)) }
+}

@@ -1,0 +1,116 @@
+/// Values of formulas such as `2*kp1/(km1 + 3)^2`, as they appear in network files.
+namespace models
+
+@derive(Eq, Show)
+pub enum Bad {
+    /// A formula that makes no sense, or uses a name that is not known.
+    Formula { text: str }
+    /// A network file without this part, or with a line in it that cannot be read.
+    Part { name: str }
+    /// A reaction with more than two reactants.
+    TooManyReactants { line: str }
+}
+
+priv struct Reader { text: Vec<u8>, at: u64 }
+
+priv fn Reader.peek(mut r: Reader) -> u8 {
+    // Skip spaces, then look at the next character. 0 is the end.
+    while r.at < r.text.len() && r.text[r.at] == 32 { r.at += 1 }
+    if r.at < r.text.len() { r.text[r.at] } else { 0 }
+}
+
+priv fn Reader.takes(mut r: Reader, c: u8) -> bool {
+    if r.peek() != c { return false }
+    r.at += 1
+    true
+}
+
+priv fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+priv fn is_letter(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+
+/// The value of a formula, with `known` for the names in it.
+pub fn evaluate(text: str, known: Map<str, f64>) -> f64 fails { Bad } {
+    let r = Reader { text: std.bytes.of_str(text), at: 0 }
+    let v = sum(mut r, text, known)?
+    if r.peek() != 0 { fail .Formula { text: text.clone() } }
+    v
+}
+
+priv fn sum(mut r: Reader, text: str, known: Map<str, f64>) -> f64 fails { Bad } {
+    let v = product(mut r, text, known)?
+    while true {
+        // 43 is `+`, and 45 is `-`.
+        if r.takes(43) { v += product(mut r, text, known)? } else if r.takes(45) { v -= product(mut r, text, known)? } else { break }
+    }
+    v
+}
+
+priv fn product(mut r: Reader, text: str, known: Map<str, f64>) -> f64 fails { Bad } {
+    let v = signed(mut r, text, known)?
+    while true {
+        // 42 is `*`, and 47 is `/`.
+        if r.takes(42) { v *= signed(mut r, text, known)? } else if r.takes(47) { v /= signed(mut r, text, known)? } else { break }
+    }
+    v
+}
+
+/// `-x^2` is `-(x^2)`.
+priv fn signed(mut r: Reader, text: str, known: Map<str, f64>) -> f64 fails { Bad } {
+    // 45 is `-`, 43 is `+`, and 94 is `^`.
+    if r.takes(45) { return -signed(mut r, text, known)? }
+    if r.takes(43) { return signed(mut r, text, known)? }
+    let v = single(mut r, text, known)?
+    if r.takes(94) { v = v.pow(signed(mut r, text, known)?) }
+    v
+}
+
+priv fn single(mut r: Reader, text: str, known: Map<str, f64>) -> f64 fails { Bad } {
+    // A formula in brackets.
+    if r.takes(40) {
+        let v = sum(mut r, text, known)?
+        if !r.takes(41) { fail .Formula { text: text.clone() } }
+        return v
+    }
+    // A number, such as 1.5e-3.
+    let c = r.peek()
+    let from = r.at
+    if is_digit(c) || c == 46 {
+        while r.at < r.text.len() {
+            let d = r.text[r.at]
+            let exponent = r.at > from && (r.text[r.at - 1] == 101 || r.text[r.at - 1] == 69)
+            if !(is_digit(d) || d == 46 || d == 101 || d == 69 || (exponent && (d == 43 || d == 45))) { break }
+            r.at += 1
+        }
+        return try { std.num.parse_f64(text[from..r.at])? } catch { std.Malformed { .. } => fail .Formula { text: text.clone() } }
+    }
+    // A name.
+    if !is_letter(c) { fail .Formula { text: text.clone() } }
+    while r.at < r.text.len() && (is_letter(r.text[r.at]) || is_digit(r.text[r.at])) { r.at += 1 }
+    let name = text[from..r.at].clone()
+    // If a bracket follows, it is a function.
+    if r.takes(40) {
+        let v = sum(mut r, text, known)?
+        if !r.takes(41) { fail .Formula { text: text.clone() } }
+        if name == "exp" { return v.exp() }
+        if name == "ln" || name == "log" { return v.ln() }
+        if name == "sqrt" { return v.sqrt() }
+        fail .Formula { text: text.clone() }
+    }
+    // Otherwise it has a known value.
+    match known.lookup(name) {
+        .Some(v) => v
+        .None => fail .Formula { text: text.clone() }
+    }
+}
+
+test "formulas" {
+    let known = Map.new<str, f64>()
+    known.insert("k_1", 4.0)
+    assert evaluate("2*k_1/(1 + 3)^2", known)? == 0.5
+    assert evaluate("-k_1^2 - 1.5e-1*2", known)? == -16.3
+    assert evaluate("exp(0) + sqrt(k_1)", known)? == 3.0
+    for bad in ["k_2", "1 +", "(1", "1 2", ""] {
+        let refused = try { evaluate(bad, known)? == 0.0 && false } catch { Bad.Formula { .. } => true, Bad.Part { .. } | Bad.TooManyReactants { .. } => false }
+        assert refused
+    }
+}

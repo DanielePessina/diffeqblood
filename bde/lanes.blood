@@ -1,0 +1,282 @@
+/// Rosenbrock methods for four systems at once: each SIMD lane holds one system.
+///
+/// Every system keeps its own time and step size. That costs nothing here: an attempt at a step is always one
+/// factorisation and the same number of stages, whatever the size of the step. A common step size would have to
+/// be the smallest of the four, and the result of a system would depend on its neighbours. When a system is
+/// done, the next one takes its lane.
+///
+/// BDF does not fit: its systems need new factors at different steps, and different numbers of Newton rounds.
+namespace bde
+
+/// A system in a lane, between two attempts.
+priv struct Lane<P> {
+    i: u64
+    p: P
+    y: Vec<f64>
+    g: Progress
+    w: Stiff
+    saves: Saves
+    /// The last attempt: its error, whether the system had to make it alone, and the answer of `look_between`.
+    error: Option<f64>
+    alone: bool
+    look: bool
+}
+
+/// The numbers of one attempt. Number `i` of lane `m` is at `4 i + m`; stage `j` of `k` starts at `4 n j`.
+priv struct Four {
+    n: u64
+    matrix: Vec<f64>
+    factors: lu.Batch
+    k: Vec<f64>
+    y: Vec<f64>
+    y1: Vec<f64>
+    f: Vec<f64>
+    ft: Vec<f64>
+    b: Vec<f64>
+    r: Vec<f64>
+    zero: Vec<f64>
+}
+
+priv fn Four.new<M: Rosenbrock>(l: Linear) -> Four {
+    let z = Vec.filled(4 * l.n, 0.0f64)
+    Four { n: l.n, matrix: Vec.filled(4 * l.w.len(), 0.0f64), factors: lu.Batch.new(l.plan), k: Vec.filled(4 * l.n * Rosenbrock.stages<M>(), 0.0f64), y: z.clone(), y1: z.clone(), f: z.clone(), ft: z.clone(), b: z.clone(), r: z.clone(), zero: move z }
+}
+
+/// Puts `x` in lane `m` of `four`.
+@inline @overflow(wrap)
+priv fn give(mut four: [f64], m: u64, x: [f64]) { for i in 0..x.len() { four[4 * i + m] = x[i] } }
+/// Copies lane `m` of `four` to the start of `x`, which may be longer if another method used it before.
+@inline @overflow(wrap)
+priv fn fetch(mut x: [f64], four: [f64], m: u64) { for i in 0..four.len() / 4 { x[i] = four[4 * i + m] } }
+
+@inline(always) @overflow(wrap)
+priv fn quad(a: [f64], i: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(a, 4 * i) }
+@inline(always) @overflow(wrap)
+priv fn put_quad(mut a: [f64], i: u64, x: simd<f64, 4>) { std.simd.f64x4.store_slice(x, mut a, 4 * i) }
+
+// One system, with what `ask` needs of it. In `work_in_lanes` itself, the compiler refuses these closures.
+
+priv fn alone<M: Rosenbrock, P: Problem + std.Storable, Q: std.Storable>(mut p: P, mut own: Q, ask: (mut Q, move Ask, f64, [f64], mut [f64]) -> bool, mut y: [f64], t0: f64, t1: f64, o: Options, mut w: Stiff, mut saves: Saves) -> Report { rosenbrock<M, P>(mut p, { move what, t, u, out => ask(mut own, what, t, u, mut out) }, mut y, t0, t1, o, mut w, mut saves) }
+
+priv fn begin<M: Rosenbrock, P: Problem + std.Storable, Q: std.Storable>(mut p: P, mut own: Q, ask: (mut Q, move Ask, f64, [f64], mut [f64]) -> bool, y: [f64], t0: f64, t1: f64, o: Options, mut w: Stiff, mut saves: Saves) -> Progress { Progress.new<M, P>(mut p, { move what, t, u, out => ask(mut own, what, t, u, mut out) }, y, t0, t1, o, mut w, mut saves) }
+
+priv fn end<P: Problem + std.Storable, Q: std.Storable>(mut g: Progress, mut none: Bends, mut p: P, mut own: Q, ask: (mut Q, move Ask, f64, [f64], mut [f64]) -> bool, mut y: [f64], o: Options, mut w: Stiff, mut saves: Saves) -> Report { Progress.finish(mut g, mut none, mut p, { move what, t, u, out => ask(mut own, what, t, u, mut out) }, mut y, o, mut w, mut saves) }
+
+/// Solves the systems that `next` hands out until there are none left. Returns what `finish` makes of each, see `solve_in_lanes`.
+priv fn work_in_lanes<M: Rosenbrock, P: Problem + std.Storable, Q: std.Storable, T: std.Portable>(count: u64, start: (u64) -> Start<P, Q>, ask: (mut Q, move Ask, f64, [f64], mut [f64]) -> bool, finish: (u64, move Q, move Solved) -> T, o: Options, planned: Stiff, next: std.sync.Atomic<u64>) -> Vec<(u64, T)> {
+    // Memory for the four lanes, and for what can be used again.
+    let four = Four.new<M>(planned.linear)
+    // No columns.
+    let none = Bends.none(Sens.none(planned.linear.n, 1.0))
+    let lanes = Vec.new<Lane<P>>()
+    // What `ask` needs of each.
+    let owns = Vec.new<Q>()
+    let spare = Vec.new<Stiff>()
+    let done = Vec.new<(u64, T)>()
+    // Each round is one attempt at a step in every lane.
+    while true {
+        let m: u64 = 0
+        while m < 4 {
+            // An empty lane gets the next system.
+            if m == lanes.len() {
+                let i = next.fetch_add(1, .Relaxed)
+                if i >= count { break }
+                let Start { p, own, y, t0, t1, saves } = start(i)
+                let w = (try spare.pop()).ok() ?? planned.clone()
+                w.linear.renew(p)
+                // A system with columns for sensitivities is solved alone.
+                if y.len() != w.linear.n {
+                    let report = alone<M, P, Q>(mut p, mut own, ask, mut y, t0, t1, o, mut w, mut saves)
+                    done.push((i, finish(i, move own, Solved { y, report, saves })))
+                    continue
+                }
+                // This one cannot start: report that, and take another.
+                if refusal<M>(w.linear, y, t0, t1, o) is .Some(status) {
+                    done.push((i, finish(i, move own, Solved { y, report: Report { status, t: t0 }, saves })))
+                    continue
+                }
+                let g = begin<M, P, Q>(mut p, mut own, ask, y, t0, t1, o, mut w, mut saves)
+                lanes.push(Lane { i, p, y, g, w, saves, error: .None, alone: false, look: false })
+                owns.push(move own)
+            }
+            // Get the next step ready. If the system is done, hand in its result.
+            if lanes[m].prepare<M, P, Q>(mut none, mut owns[m], ask, o) {
+                m += 1
+            } else {
+                // The last lane, which is not prepared yet, moves here.
+                let .Some(Lane { i, p, y, g, w, saves, .. }) = (try lanes.swap_remove(m)).ok() else { break }
+                let .Some(own) = (try owns.swap_remove(m)).ok() else { break }
+                let report = end(mut g, mut none, mut p, mut own, ask, mut y, o, mut w, mut saves)
+                done.push((i, finish(i, move own, Solved { y, report, saves })))
+                spare.push(move w)
+            }
+        }
+        // No systems left: done. Otherwise one step in all lanes.
+        if lanes.len() == 0 { break }
+        four.step<M, P, Q>(mut lanes, mut owns, ask, planned.linear, o)
+    }
+    done
+}
+
+priv fn Lane.prepare<M: Rosenbrock, P: Problem + std.Storable, Q: std.Storable>(mut a: Lane<P>, mut none: Bends, mut own: Q, ask: (mut Q, move Ask, f64, [f64], mut [f64]) -> bool, o: Options) -> bool { Progress.prepare<M, P>(mut a.g, mut none, mut a.p, { move what, t, u, out => ask(mut own, what, t, u, mut out) }, mut a.y, o, mut a.w, mut a.saves) }
+
+/// One attempt in every lane, and what each system makes of it.
+priv fn Four.step<M: Rosenbrock, P: Problem + std.Storable, Q: std.Storable>(mut x: Four, mut lanes: [Lane<P>], mut owns: [Q], ask: (mut Q, move Ask, f64, [f64], mut [f64]) -> bool, l: Linear, o: Options) {
+    // The stages, the new states and their errors, for all lanes at once.
+    let off = x.stages<M, P, Q>(mut lanes, mut owns, ask, l, o)
+    let errors = x.estimate<M>(o)
+    let look = false
+    // Each system takes its own results.
+    for m in 0..lanes.len() {
+        lanes[m].receive<M, P, Q>(mut x, m, off[m], errors[m], mut owns[m], ask, o)
+        look = look || lanes[m].look
+    }
+    // Solve for the error inside the step, where that is needed.
+    if look { x.factors.solve(l.plan, mut x.b) }
+    // Each system accepts or rejects its own step.
+    for m in 0..lanes.len() { lanes[m].finish<M, P, Q>(x, m, mut owns[m], ask, o) }
+}
+
+/// Takes the results of lane `m` out of `x`. The lanes cannot swap rows, so their factors can be bad; and they
+/// know no mass matrix. In those cases the system makes this attempt again, alone.
+priv fn Lane.receive<M: Rosenbrock, P: Problem + std.Storable, Q: std.Storable>(mut a: Lane<P>, mut x: Four, m: u64, off: f64, error: f64, mut own: Q, ask: (mut Q, move Ask, f64, [f64], mut [f64]) -> bool, o: Options) {
+    // Count the work.
+    a.w.linear.factorisations += 1
+    a.g.r.evals += Rosenbrock.stages<M>() - 1
+    a.alone = !(off <= 1e-3) || a.w.linear.mass.len() > 0
+    // Make the attempt again alone, or copy the results of the lane.
+    if a.alone {
+        a.error = try_step<M, P>(mut a.g, mut a.p, { move what, t, u, out => ask(mut own, what, t, u, mut out) }, a.y, o, mut a.w)
+    } else {
+        a.error = .Some(error)
+        fetch(mut a.w.y1, x.y1, m)
+        fetch(mut a.w.k, x.k, m)
+        if last_is_first<M>() { fetch(mut a.w.f, x.f, m) }
+    }
+    // Is a state inside the step needed?
+    a.look = Progress.look_between<M, P>(mut a.g, mut a.p, { move what, t, u, out => ask(mut own, what, t, u, mut out) }, a.y, a.error ?? std.f64.INFINITY, mut a.w, a.saves)
+    if a.look { give(mut x.b, m, a.g.track.d) }
+}
+
+/// After the lanes have solved what `look_between` asked for.
+priv fn Lane.finish<M: Rosenbrock, P: Problem + std.Storable, Q: std.Storable>(mut a: Lane<P>, x: Four, m: u64, mut own: Q, ask: (mut Q, move Ask, f64, [f64], mut [f64]) -> bool, o: Options) {
+    if a.look {
+        if a.alone { a.w.linear.solve(mut a.g.track.d) } else { fetch(mut a.g.track.d, x.b, m) }
+        a.error = .Some(larger(a.error ?? 0.0, Progress.error_between<M>(a.g, a.y, a.w, o)))
+    }
+    Progress.judge<M, P>(mut a.g, mut a.p, { move what, t, u, out => ask(mut own, what, t, u, mut out) }, mut a.y, a.error, mut a.w, mut a.saves)
+}
+
+/// Loads the lanes, and factors their matrices `1 / (h gamma) - J`.
+@overflow(wrap)
+priv fn Four.factor<M: Rosenbrock, P: Problem + std.Storable, Q: std.Storable>(mut x: Four, lanes: [Lane<P>], l: Linear) -> [bool; 4] {
+    std.slice.fill(mut x.matrix, 0.0)
+    // Copy each system into its lane, and fill in its matrix.
+    for m in 0..lanes.len() {
+        give(mut x.y, m, lanes[m].y)
+        give(mut x.f, m, lanes[m].g.f0)
+        give(mut x.ft, m, lanes[m].w.ft)
+        let jac = lanes[m].w.linear.jac
+        for e in 0..l.at.len() { x.matrix[4 * l.at[e] + m] = -jac[e] }
+        let c = 1.0 / (lanes[m].g.step * Rosenbrock.gamma<M>())
+        for d in l.diagonal { x.matrix[4 * d + m] += c }
+    }
+    // Factor all four at once.
+    x.factors.factor(l.plan, x.matrix)
+}
+
+/// The stages, as `stages` does them for one system. Returns how far off the first linear solve is.
+@overflow(wrap)
+priv fn Four.stages<M: Rosenbrock, P: Problem + std.Storable, Q: std.Storable>(mut x: Four, mut lanes: [Lane<P>], mut owns: [Q], ask: (mut Q, move Ask, f64, [f64], mut [f64]) -> bool, l: Linear, o: Options) -> [f64; 4] {
+    // The factors, and the step size of each lane.
+    let good = x.factor<M, P, Q>(lanes, l)
+    let s = Rosenbrock.stages<M>()
+    let h = [1.0f64; 4]
+    for m in 0..lanes.len() { h[m] = lanes[m].g.step }
+    let steps = quad(h, 0)
+    let per_step = std.simd.f64x4.splat(1.0) / steps
+    let off = [0.0f64; 4]
+    for i in 0..s {
+        let c = [0.0f64; 20]
+        // f at the state of this stage, system by system.
+        if i > 0 {
+            for j in 0..i { c[j] = Rosenbrock.a<M>(i * s + j) }
+            sum_up(mut x.y1, x.y, x.k, c[0..i])
+            for m in 0..lanes.len() { lanes[m].derivative(mut x, m, Rosenbrock.at<M>(i), mut owns[m], ask) }
+        }
+        // The right side: f, the earlier stages, and df/dt.
+        for j in 0..i { c[j] = Rosenbrock.c<M>(i * s + j) }
+        sum_up(mut x.b, x.zero, x.k, c[0..i])
+        let d = std.simd.f64x4.splat(Rosenbrock.d<M>(i)) * steps
+        for e in 0..x.n {
+            let sum = std.simd.f64x4.fma(quad(x.b, e), per_step, quad(x.f, e))
+            put_quad(mut x.b, e, std.simd.f64x4.fma(d, quad(x.ft, e), sum))
+        }
+        // Solve all four systems for the stage.
+        let k = x.k.items.slice_mut(4 * x.n * i, 4 * x.n * (i + 1))
+        copy(mut k, x.b)
+        x.factors.solve(l.plan, mut k)
+        if i == 0 { off = x.residual(l, o) }
+    }
+    // Turn the residuals into errors. Without usable factors, the error is infinite.
+    for m in 0u64..4 { off[m] = if good[m] { off[m] * (h[m] * Rosenbrock.gamma<M>()).abs() } else { std.f64.INFINITY } }
+    off
+}
+
+/// Puts `f` at the state in lane `m` of `y1` there in `f`.
+priv fn Lane.derivative<P: Problem + std.Storable, Q: std.Storable>(mut a: Lane<P>, mut x: Four, m: u64, at: f64, mut own: Q, ask: (mut Q, move Ask, f64, [f64], mut [f64]) -> bool) {
+    fetch(mut a.w.y1, x.y1, m)
+    rhs(mut a.p, { move what, t, u, out => ask(mut own, what, t, u, mut out) }, a.g.t + at * a.g.step, a.w.y1[0..x.n], mut a.w.f[0..x.n])
+    give(mut x.f, m, a.w.f[0..x.n])
+}
+
+/// The size of `b - W k` for the first stage.
+@overflow(wrap)
+priv fn Four.residual(mut x: Four, l: Linear, o: Options) -> [f64; 4] {
+    copy(mut x.r, x.b)
+    // Subtract the matrix times the stage, column by column.
+    for j in 0..x.n {
+        let kj = quad(x.k, j)
+        for e in l.all.starts[j]..l.all.starts[j + 1] {
+            let i = l.all.rows[e]
+            let rest = std.simd.f64x4.fma(-quad(x.matrix, e), kj, quad(x.r, i))
+            put_quad(mut x.r, i, rest)
+        }
+    }
+    lane_norms(x.r, x.y, x.y, o)
+}
+
+/// Puts the new states in `y1`, and returns their estimated errors.
+priv fn Four.estimate<M: Rosenbrock>(mut x: Four, o: Options) -> [f64; 4] {
+    let s = Rosenbrock.stages<M>()
+    // The weights of the stages in the new state and in the error estimate.
+    let b = [0.0f64; 20]
+    let e = [0.0f64; 20]
+    for j in 0..s {
+        b[j] = Rosenbrock.b<M>(j)
+        e[j] = Rosenbrock.e<M>(j)
+    }
+    // The new states, and their estimated errors.
+    sum_up(mut x.y1, x.y, x.k, b[0..s])
+    sum_up(mut x.r, x.zero, x.k, e[0..s])
+    lane_norms(x.r, x.y, x.y1, o)
+}
+
+/// `scaled_norm` of each lane.
+@overflow(wrap)
+priv fn lane_norms(x: [f64], a: [f64], b: [f64], o: Options) -> [f64; 4] {
+    let n = x.len() / 4
+    let sum = std.simd.f64x4.splat(0.0)
+    // Sum of squares, each part divided by the error allowed there.
+    for i in 0..n {
+        let (u, v) = (quad(a, i), quad(b, i))
+        let big = std.simd.f64x4.max(std.simd.f64x4.max(u, -u), std.simd.f64x4.max(v, -v))
+        let r = quad(x, i) / std.simd.f64x4.fma(std.simd.f64x4.splat(o.rtol), big, std.simd.f64x4.splat(o.floor(i)))
+        sum = std.simd.f64x4.fma(r, r, sum)
+    }
+    // Root of the mean, for each lane.
+    let norms = [0.0f64; 4]
+    put_quad(mut norms, 0, sum)
+    for m in 0u64..4 { norms[m] = (norms[m] / n.to_f64()).sqrt() }
+    norms
+}

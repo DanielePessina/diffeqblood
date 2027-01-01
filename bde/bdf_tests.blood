@@ -1,0 +1,96 @@
+/// The orders of BDF: that each is what it says, and that order 6 gives way where it is not stable.
+namespace bde
+
+/// Pairs of states that turn and fade at rates from 1 to 10^4, around the slow curve `sin t`. The eigenvalues lie `angle` away from the
+/// negative axis.
+@derive(Copy)
+priv struct Fan { angle: f64 }
+
+/// How many pairs there are.
+priv const PAIRS: u64 = 20
+
+impl Problem for Fan {
+    fn size(p: Fan) -> u64 { 2 * PAIRS }
+    fn rhs(mut p: Fan, t: f64, y: [f64], mut out: [f64]) {
+        for i in 0..PAIRS {
+            let size = 10.0f64.pow(4.0 * i.to_f64() / (PAIRS - 1).to_f64())
+            let (fade, turn) = (size * p.angle.cos(), size * p.angle.sin())
+            let (a, b) = (y[2 * i] - t.sin(), y[2 * i + 1] - t.sin())
+            out[2 * i] = t.cos() - fade * a + turn * b
+            out[2 * i + 1] = t.cos() - turn * a - fade * b
+        }
+    }
+}
+
+/// Solves from 0 to 20, starting off the curve. Returns the error at the end.
+priv fn solve_fan(degrees: f64, max_order: u64, tol: f64) -> (Report, f64) {
+    let p = Fan { angle: degrees * std.f64.PI / 180.0 }
+    let w = Stiff.new(p)
+    let y = Vec.filled(2 * PAIRS, 0.1f64)
+    let r = bdf(mut p, never, mut y, 0.0, 20.0, Options { rtol: tol, atol: tol, max_order }, mut w, mut Saves.none())
+    let error = 0.0f64
+    for v in y { error = larger(error, (v - 20.0f64.sin()).abs()) }
+    (r, error)
+}
+
+/// `1 + t + .. + t^k`.
+priv fn polynomial(k: u64, t: f64) -> f64 {
+    let sum = 0.0f64
+    for _ in 0..=k { sum = sum * t + 1.0 }
+    sum
+}
+
+/// Its differences at 0, for steps of `h`.
+priv fn differences(k: u64, h: f64) -> Vec<f64> {
+    let d: Vec<f64> = []
+    for j in 0..=k { d.push(polynomial(k, -j.to_f64() * h)) }
+    for j in 1..=k { for back in 0..=k - j { d[k - back] = d[k - back - 1] - d[k - back] } }
+    d
+}
+
+test "a change of the step size keeps a polynomial" {
+    for k in 1..=MOST {
+        let d = differences(k, 0.3)
+        // Between two of its points the polynomial of the differences is the same one.
+        let inside = [0.0f64]
+        look_back(-0.4, d, 1, k, [0.0], mut inside)
+        assert((inside[0] - polynomial(k, -0.12)).abs() < 1e-13)
+        rescale(mut d, 1, k, 0.7)
+        let exact = differences(k, 0.21)
+        for j in 0..=k { assert((d[j] - exact[j]).abs() < 1e-13) }
+    }
+}
+
+test "a higher order takes fewer steps on a smooth solution" {
+    let before = std.u64.MAX
+    for max_order in 2..=MOST {
+        let (r, error) = solve_fan(0.0, max_order, 1e-9)
+        assert(r.status == .Success && error < 1e-6)
+        assert(r.accepted < before)
+        before = r.accepted
+    }
+}
+
+test "order 6 gives way where only order 5 is stable" {
+    for degrees in [20.0f64, 30.0, 40.0, 50.0, 60.0, 80.0] {
+        for tol in [1e-5f64, 1e-8] {
+            // The last digits of the tolerance change the number of steps by up to a third, so five solves are compared.
+            let (five, six): (u64, u64) = (0, 0)
+            for near in [0.98f64, 0.99, 1.0, 1.01, 1.02] {
+                let (a, a_error) = solve_fan(degrees, 5, tol * near)
+                let (b, b_error) = solve_fan(degrees, 6, tol * near)
+                assert(a.status == .Success && b.status == .Success)
+                five += a.accepted + a.rejected
+                six += b.accepted + b.rejected
+                // At 60 degrees order 5 is not stable either, and its error is far above the tolerance too.
+                if near == 1.0 { assert(b_error < larger(100.0 * tol, 3.0 * a_error)) }
+            }
+            // Without the wait of `Ceiling` it would be up to twice as many.
+            assert(six.to_f64() < 1.3 * five.to_f64())
+        }
+    }
+}
+
+test "there is no order 0 or 7" {
+    for max_order in [0u64, 7] { assert(solve_fan(0.0, max_order, 1e-6).0.status == .BadInput) }
+}

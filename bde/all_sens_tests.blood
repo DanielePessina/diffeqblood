@@ -1,0 +1,352 @@
+/// Derivatives of every method that has them: what must hold exactly, and against small changes.
+namespace bde
+
+/// As `integrate`, but Newton's method leaves only `newton` times the tolerance. Then what is left is the error of the method.
+priv fn solve_tight<P: Problem>(method: Method, newton: f64, mut p: P, mut y: [f64], t1: f64, o: Options, mut w: Stiff, mut save: Saves) -> Report {
+    match method {
+        .Bdf => bdf_with(newton, mut p, never, mut y, 0.0, t1, o, mut w, mut save)
+        .TrBdf2 => dirk_with<TrBdf2, P>(newton, mut p, never, mut y, 0.0, t1, o, mut w, mut save)
+        .Kvaerno3 => dirk_with<Kvaerno3, P>(newton, mut p, never, mut y, 0.0, t1, o, mut w, mut save)
+        .Kvaerno4 => dirk_with<Kvaerno4, P>(newton, mut p, never, mut y, 0.0, t1, o, mut w, mut save)
+        .Kvaerno5 => dirk_with<Kvaerno5, P>(newton, mut p, never, mut y, 0.0, t1, o, mut w, mut save)
+        .KenCarp4 => dirk_with<KenCarp4, P>(newton, mut p, never, mut y, 0.0, t1, o, mut w, mut save)
+        .KenCarp5 => dirk_with<KenCarp5, P>(newton, mut p, never, mut y, 0.0, t1, o, mut w, mut save)
+        .Radau5 => radau_with(.Some(newton), mut p, never, mut y, 0.0, t1, o, mut w, mut save)
+        _ => integrate(method, mut p, mut y, 0.0, t1, o, mut w, mut save)
+    }
+}
+
+/// For a model that is linear in `parts`: its start, then its parameters. Then each saved state is the sum of its derivatives times
+/// those, whatever the steps were, and however large their error. Returns by how much that is missed on the way back.
+priv fn missed_back<P: Problem>(method: Method, move model: P, y0: [f64], parameters: [f64], t1: f64, tol: f64, times: [f64]) -> f64 {
+    let n = y0.len()
+    let w = Stiff.new(model)
+    let saves = Saves.recorded(times)
+    let y = y0.to_vec()
+    assert solve_tight(method, 1e-14 / tol, mut model, mut y, t1, Options { rtol: tol, atol: tol }, mut w, mut saves).status == .Success
+    let most = 0.0f64
+    for i in 0..n * times.len() {
+        let weights = Vec.filled(n * times.len(), 0.0f64)
+        weights[i] = 1.0
+        let (first, gradient) = (Vec.filled(n, 0.0f64), Vec.filled(model.parameters(), 0.0f64))
+        assert saves.tape.back(mut model, never, mut w, times, weights, 1e-15, mut first, mut gradient)
+        let sum = 0.0f64
+        for j in 0..n { sum += first[j] * y0[j] }
+        for j in 0..parameters.len() { sum += gradient[j] * parameters[j] }
+        most = most.max((sum - saves.states[i]).abs())
+    }
+    most
+}
+
+/// The same for the columns. Here the start is among the parameters, and `y` has the state and its columns.
+priv fn missed_forward<P: Problem>(method: Method, move model: P, y0: [f64], parameters: [f64], t1: f64, tol: f64, times: [f64]) -> f64 {
+    let n = y0.len() / (parameters.len() + 1)
+    let w = Stiff.new(model)
+    let saves = Saves.at(times)
+    let y = y0.to_vec()
+    assert solve_tight(method, 1e-14 / tol, mut model, mut y, t1, Options { rtol: tol, atol: tol }, mut w, mut saves).status == .Success
+    let most = 0.0f64
+    for i in 0..times.len() {
+        for x in 0..n {
+            let sum = 0.0f64
+            for j in 0..parameters.len() { sum += saves.states[i * y.len() + (j + 1) * n + x] * parameters[j] }
+            most = most.max((sum - saves.states[i * y.len() + x]).abs())
+        }
+    }
+    most
+}
+
+test "derivatives belong to the steps that were taken, not to the exact solution" {
+    let times: Vec<f64> = [0.0, 0.003, 0.7, 1.0, 1.6, 5.0]
+    let p = [4.0f64, 5.0, 3.0, 2.0]
+    for method in ALL {
+        for tol in [1e-3f64, 1e-5, 1e-7] {
+            let back = missed_back(method, Straight { p, given: false }, [3.0, 2.0], p[0..4], 5.0, tol, times)
+            // The first two parameters start with nothing, the others are the start.
+            let forward = missed_forward(method, Straight { p, given: false }, [3.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], p, 5.0, tol, times)
+            assert back < 1e-11 && forward < 1e-11
+        }
+    }
+}
+
+test "in a DAE too, derivatives belong to the steps that were taken" {
+    let times: Vec<f64> = [0.0, 0.01, 0.6, 1.0, 1.7, 3.0]
+    for method in FOR_DAES {
+        for tol in [1e-3f64, 1e-5, 1e-7] {
+            let model = Level { q: 2.0, given: false }
+            // The start of `z` is only a guess.
+            assert missed_back(method, model, [3.0, 0.7], [2.0], 3.0, tol, times) < 1e-11
+            assert missed_forward(method, model, [3.0, 0.7, 0.0, 5.0, 1.0, -4.0], [2.0, 3.0], 3.0, tol, times) < 1e-11
+        }
+    }
+}
+
+/// `y'' = mu (1 - y^2) y' - y`: Van der Pol's oscillator. The parameters are mu and the start of y.
+@derive(Copy)
+priv struct Pol { mu: f64 }
+impl Problem for Pol {
+    fn size(p: Pol) -> u64 { 2 }
+    fn autonomous(p: Pol) -> bool { true }
+    fn rhs(mut p: Pol, t: f64, y: [f64], mut out: [f64]) {
+        out[0] = y[1]
+        out[1] = p.mu * (1.0 - y[0] * y[0]) * y[1] - y[0]
+    }
+    fn jacobian(mut p: Pol, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = 0.0
+        out[1] = -2.0 * p.mu * y[0] * y[1] - 1.0
+        out[2] = 1.0
+        out[3] = p.mu * (1.0 - y[0] * y[0])
+        true
+    }
+    fn curve_pattern(p: Pol) -> Pattern { Pattern { starts: [0, 1, 2], rows: [1, 1] } }
+    fn curve(mut p: Pol, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool {
+        out[0] = -2.0 * p.mu * (y[1] * k[0] + y[0] * k[1])
+        out[1] = -2.0 * p.mu * y[0] * k[0]
+        true
+    }
+    fn curve_parameter_pattern(p: Pol) -> Pattern { p.parameter_pattern() }
+    fn curve_by_parameters(mut p: Pol, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool {
+        out[0] = (1.0 - y[0] * y[0]) * k[1] - 2.0 * y[0] * y[1] * k[0]
+        true
+    }
+    fn parameters(p: Pol) -> u64 { 2 }
+    fn parameter(p: Pol, j: u64) -> f64 { if j == 0 { p.mu } else { 1.0 } }
+    fn parameter_pattern(p: Pol) -> Pattern { Pattern { starts: [0, 1, 1], rows: [1] } }
+    fn by_parameters(mut p: Pol, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = (1.0 - y[0] * y[0]) * y[1]
+        true
+    }
+}
+
+/// Forward and back with the same equal steps, which are so short that `tol` refuses none. Newton's method leaves about 1e-11. Returns by how much they differ, in parts of the parameters
+/// `size`. `y` has the state and its columns. From parameter `real` on, they are the start of the state.
+priv fn apart<P: Problem + std.Clone + std.Storable>(method: Method, p: P, y: [f64], size: [f64], real: u64, t1: f64, steps: u64, tol: f64, times: [f64]) -> f64 {
+    let m = size.len()
+    let n = y.len() / (m + 1)
+    let h = t1 / steps.to_f64()
+    let o = Options { rtol: tol, atol: tol, h0: h, h_max: h }
+    let forward = p.clone()
+    let w = Stiff.new(forward)
+    let columns = Saves.at(times)
+    let u = y.to_vec()
+    let a = solve_tight(method, 1e-11 / tol, mut forward, mut u, t1, o, mut w, mut columns)
+    let back = p.clone()
+    let recorded = Saves.recorded(times)
+    let v = y[0..n].to_vec()
+    let b = solve_tight(method, 1e-11 / tol, mut back, mut v, t1, o, mut w, mut recorded)
+    assert a.accepted == b.accepted
+    let most = 0.0f64
+    for i in 0..n * times.len() {
+        let weights = Vec.filled(n * times.len(), 0.0f64)
+        weights[i] = 1.0
+        let (first, gradient) = (Vec.filled(n, 0.0f64), Vec.filled(m, 0.0f64))
+        assert recorded.tape.back(mut back, never, mut w, times, weights, 1e-15, mut first, mut gradient)
+        for j in 0..m {
+            let found = if j < real { gradient[j] } else { first[j - real] }
+            most = most.max(size[j] * (found - columns.states[i / n * y.len() + (j + 1) * n + i % n]).abs())
+        }
+    }
+    most
+}
+
+test "forward and back agree far better than they fit the exact solution" {
+    for method in ALL {
+        let stiff = apart(method, Rates { k: [0.04, 1e4, 3e7] }, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.04, 1e4, 3e7], 3, 0.1, 500, 1e30, [0.00313, 0.05, 0.1])
+        let pol = apart(method, Pol { mu: 100.0 }, [2.0, 0.0, 0.0, 0.0, 1.0, 0.0], [100.0, 1.0], 1, 1.0, 300, 1e30, [0.013, 0.5, 1.0])
+        assert stiff < 1e-8 && pol < 1e-8
+        if !is_one_of(method, FOR_DAES) { continue }
+        let start = Vec.filled(24, 0.0f64)
+        start[0] = 1.5
+        let tank = apart(method, Tank.new([0.6, 0.4, 0.35, 1.8, 0.8, 0.9, 0.5]), start, [0.6, 0.4, 0.35, 1.8, 0.8, 0.9, 0.5], 7, 6.0, 600, 1e-4, [0.0, 0.3, 2.0, 3.1, 6.0])
+        // The columns of BDF count when it chooses its order, so there the steps are not the same.
+        assert tank < if method == .Bdf { 1e-4 } else { 1e-8 }
+    }
+}
+
+/// How many times the tolerance the error of a derivative may be, for the tests below.
+priv fn close(found: f64, right: f64, tol: f64) -> bool { (found - right).abs() < 3e3 * tol + 1e-6 }
+
+test "every method: lag times, an infusion that ends at a parameter, and events that the state causes" {
+    let times: Vec<f64> = [0.5, 1.3, 2.7, 4.0]
+    for method in ALL {
+        // The dose during the infusion, after it, and at the very moment it ends.
+        for (stop, lag) in [(2.0f64, 1.0f64), (1.0, 2.0), (1.0, 1.0)] {
+            let p: Vec<f64> = [0.7, 30.0, stop, lag, 0.4, 5.0]
+            let y: Vec<f64> = [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+            let (r, saved) = run_with_columns(method, Infusion { p: p.clone(), runs: true, given: false }, mut y, 4.0, 1e-7, times)
+            assert r.status == .Success
+            for i in 0u64..4 {
+                let exact = columns_of({ q => infusion_exact(times[i], q) }, p)
+                let weights = Vec.filled(4, 0.0f64)
+                weights[i] = 1.0
+                let back = there_and_back(method, Infusion { p: p.clone(), runs: true, given: false }, [5.0], 0.0, 4.0, 1e-7, times, weights)
+                for j in 0u64..6 { assert close(p[j] * saved[7 * i + 1 + j], p[j] * exact[j], 1e-7) }
+                // The last parameter is the start.
+                for j in 0u64..6 { assert close(p[j] * back[(1 + j) % 6], p[j] * exact[j], 1e-7) }
+            }
+        }
+        let p: Vec<f64> = [0.9, 0.5, 1.5, 0.8]
+        let y: Vec<f64> = [2.0, 0.0, 0.0, 0.0, 0.0]
+        let (r, saved) = run_with_columns(method, Refill { p: p.clone(), count: 0 }, mut y, 5.0, 1e-7, [1.0, 2.2, 5.0])
+        assert r.status == .Success && r.events == 3
+        for (i, t) in [(0u64, 1.0f64), (1, 2.2), (2, 5.0)] {
+            let exact = columns_of({ q => refill_exact(t, q) }, p)
+            let weights = Vec.filled(3, 0.0f64)
+            weights[i] = 1.0
+            let back = there_and_back(method, Refill { p: p.clone(), count: 0 }, [2.0], 0.0, 5.0, 1e-7, [1.0, 2.2, 5.0], weights)
+            for j in 0u64..4 { assert close(saved[5 * i + 1 + j], exact[j], 1e-7) && close(back[1 + j], exact[j], 1e-7) }
+        }
+    }
+}
+
+test "every method: a stiff problem with adaptive steps, against small changes" {
+    let k = [0.04f64, 1e4, 3e7]
+    let times: Vec<f64> = [1e-3, 0.4, 40.0]
+    let slopes = Vec.new<Vec<f64>>()
+    for j in 0u64..3 {
+        let ends = Vec.new<Vec<f64>>()
+        for way in [1.0f64, -1.0] {
+            let q = k
+            q[j] *= 1.0 + 1e-3 * way
+            let z: Vec<f64> = [1.0, 0.0, 0.0]
+            let (_, saved) = run_with_columns(.Bdf, Rates { k: q }, mut z, 40.0, 1e-12, times)
+            ends.push(move saved)
+        }
+        for i in 0u64..9 { ends[0][i] = (ends[0][i] - ends[1][i]) / 2e-3 }
+        slopes.push(ends[0].clone())
+    }
+    for method in ALL {
+        let y = Vec.filled(12, 0.0f64)
+        y[0] = 1.0
+        // The explicit methods need thousands of steps for each second, so they only go to the second time.
+        let count = if is_one_of(method, EXPLICIT) { 2u64 } else { 3 }
+        let (asked, end) = (times.slice(0, count), times[count - 1])
+        let (_, saved) = run_with_columns(method, Rates { k }, mut y, end, 1e-7, asked)
+        for i in 0..3 * count {
+            let weights = Vec.filled(3 * count, 0.0f64)
+            weights[i] = 1.0
+            let back = there_and_back(method, Rates { k }, [1.0, 0.0, 0.0], 0.0, end, 1e-7, asked, weights)
+            for j in 0u64..3 {
+                assert close(k[j] * saved[i / 3 * 12 + 3 * (j + 1) + i % 3], slopes[j][i], 1e-8)
+                assert close(k[j] * back[3 + j], slopes[j][i], 1e-8)
+            }
+        }
+    }
+}
+
+/// Van der Pol's oscillator to the time 1 with equal steps, with its columns: by mu and by the start of y.
+priv fn pol_end(method: Method, mu: f64, steps: u64) -> Vec<f64> {
+    let p = Pol { mu }
+    let w = Stiff.new(p)
+    let saves = Saves.none()
+    // It starts where the slow part of the solution is, so that all steps can be equal.
+    let y: Vec<f64> = [2.0, -2.0 / (3.0 * mu), 0.0, 2.0 / (3.0 * mu * mu), 1.0, 0.0]
+    let h = 1.0 / steps.to_f64()
+    let r = solve_tight(method, 1e-43, mut p, mut y, 1.0, Options { rtol: 1e30, atol: 1e30, h0: h, h_max: h }, mut w, mut saves)
+    assert r.status == .Success && r.accepted == steps
+    y
+}
+
+/// The orders of the methods in `ALL`; BDF chooses its own.
+priv const ORDERS: [f64; 19] = [2.0, 3.0, 4.0, 4.0, 4.0, 5.0, 5.0, 6.0, 2.0, 3.0, 4.0, 5.0, 4.0, 5.0, 0.0, 5.0, 3.0, 5.0, 5.0]
+
+test "derivatives have the order of the method" {
+    // A little stiff, and very stiff. There the order of a stage is what counts, for the state as for the derivatives: at least 2.
+    for (mu, stiff) in [(5.0f64, false), (1000.0, true)] {
+        let exact = pol_end(.Radau5, mu, 1000)
+        for i in 0..ALL.len() {
+            let method = ALL[i]
+            // The explicit methods cannot take these steps if it is very stiff.
+            if method == .Bdf || (stiff && is_one_of(method, EXPLICIT)) { continue }
+            // With 40 steps, Radau and the explicit methods of order 5 have little more than rounding left.
+            let steps = if method == .Radau5 || is_one_of(method, EXPLICIT) { 8 } else { 20 }
+            let (long, short) = (pol_end(method, mu, steps), pol_end(method, mu, 2 * steps))
+            // The column by mu, then that by the start.
+            for x in [2u64, 4] {
+                let order = ((long[x] - exact[x]) / (short[x] - exact[x])).abs().log2()
+                // By mu the errors are only rounding if it is very stiff.
+                if stiff { assert x == 2 || order > 1.9 } else { assert order > ORDERS[i] - 0.7 }
+            }
+        }
+    }
+}
+
+test "a stop at the very start, which can move, and reads a state without a rate" {
+    // `lag` is 0, so the first dose of the tank comes at the start.
+    let p: Vec<f64> = [0.6, 0.4, 0.2, 1.8, 0.0, 0.9, 0.5]
+    let slopes = Vec.new<Vec<f64>>()
+    // A later start of the same solve is a later dose: `lag` can only grow.
+    for j in 0u64..7 {
+        let one = Vec.filled(6, 0.0f64)
+        for (at, by) in [(0.0f64, -1.5f64), (1.0, 2.0), (2.0, -0.5)] {
+            let q = p.clone()
+            q[j] += 1e-4 * at
+            let y: Vec<f64> = [1.5, 0.0, 0.0]
+            let (r, saved) = run_with_columns(.Bdf, Tank.new(q), mut y, 3.0, 1e-12, [1.5, 3.0])
+            assert r.status == .Success
+            for i in 0u64..6 { one[i] += by / 1e-4 * saved[i] }
+        }
+        slopes.push(move one)
+    }
+    for method in FOR_DAES {
+        let y = Vec.filled(24, 0.0f64)
+        y[0] = 1.5
+        let (r, saved) = run_with_columns(method, Tank.new(p), mut y, 3.0, 1e-7, [0.0, 1.5, 3.0])
+        assert r.status == .Success
+        // The state saved at the start is that after the dose.
+        assert (saved[0] - 2.0).abs() < 1e-12
+        for i in 0u64..6 {
+            let weights = Vec.filled(9, 0.0f64)
+            weights[3 + i] = 1.0
+            let back = there_and_back(method, Tank.new(p), [1.5, 0.0, 0.0], 0.0, 3.0, 1e-7, [0.0, 1.5, 3.0], weights)
+            for j in 0u64..7 {
+                assert close(saved[24 * (1 + i / 3) + 3 * (j + 1) + i % 3], slopes[j][i], 1e-8)
+                assert close(back[3 + j], slopes[j][i], 1e-8)
+            }
+        }
+    }
+    // Every method gives the dose, and can also save the state before it.
+    for method in FOR_DAES {
+        for before in [false, true] {
+            let (model, y, saves) = (Tank.new(p), [1.5f64, 0.0, 0.0], Saves.at([0.0]))
+            let w = Stiff.new(model)
+            assert integrate(method, mut model, mut y, 0.0, 0.5, Options { before }, mut w, mut saves).status == .Success
+            assert (saves.states[0] - if before { 1.5 } else { 2.0 }).abs() < 1e-9
+        }
+    }
+}
+
+/// `y' = p[1] - p[0] y`, whose derivative by the first parameter stops being a number at the time 0.5. That by the second stays fine.
+priv struct HalfBroken {}
+impl Problem for HalfBroken {
+    fn size(p: HalfBroken) -> u64 { 1 }
+    fn rhs(mut p: HalfBroken, t: f64, y: [f64], mut out: [f64]) { out[0] = 1.0 - y[0] }
+    fn jacobian(mut p: HalfBroken, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = -1.0
+        true
+    }
+    fn autonomous(p: HalfBroken) -> bool { true }
+    fn curve(mut p: HalfBroken, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool { true }
+    fn curve_parameter_pattern(p: HalfBroken) -> Pattern { Pattern { starts: [0, 1, 1], rows: [0] } }
+    fn curve_by_parameters(mut p: HalfBroken, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool {
+        out[0] = -k[0]
+        true
+    }
+    fn parameters(p: HalfBroken) -> u64 { 2 }
+    fn parameter(p: HalfBroken, j: u64) -> f64 { 1.0 }
+    fn parameter_pattern(p: HalfBroken) -> Pattern { Pattern { starts: [0, 1, 2], rows: [0, 0] } }
+    fn by_parameters(mut p: HalfBroken, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = if t > 0.5 { std.f64.NAN } else { -y[0] }
+        out[1] = 1.0
+        true
+    }
+}
+
+test "every method: a derivative that is not a number stops the solve, also if the next one is fine" {
+    for method in ALL {
+        let y: Vec<f64> = [0.0, 0.0, 0.0]
+        let (r, _) = run_with_columns(method, HalfBroken {}, mut y, 1.0, 1e-6, [])
+        assert r.status != .Success
+        for x in y { assert x.is_finite() }
+    }
+}

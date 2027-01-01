@@ -1,0 +1,7 @@
+/// Models to solve: reaction networks from files, and well-known test problems.
+Package {
+    name: "models"
+    version: "0.0.1"
+    caps: []
+    deps: [Dep { name: "bde" }]
+}

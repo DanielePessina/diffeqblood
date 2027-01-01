@@ -1,0 +1,103 @@
+/// One column for all parameters at once, for the steps of a recorded solve.
+///
+/// The steps of a solve suit its state. A derivative can have fast parts that the state has not, and then such steps are too long for it: on a
+/// diffusion with a conductivity in each cell, the gradient was off by 1.5e-3 at a tolerance of 1e-6. So a recorded solve takes along the derivative in one
+/// direction, `sum_j along_j dy/dp_j`, and its error counts for the steps. With random signs in `along`, what is wrong in any of the
+/// derivatives most likely shows in the sum. That one random direction tells the size of many derivatives is an idea of C. S. Kenney and A. J. Laub, SIAM Journal
+/// on Scientific Computing 15 (1994), 36. Y. Cao and L. Petzold, the same journal 26 (2004), 359, estimate the error of a finished solve with it. To choose the
+/// steps with it is our adaptation.
+namespace bde
+
+/// How much of the column's error counts. With 1 the gradients were hardly better, and took longer.
+const SHARE: f64 = 0.3
+
+/// What the columns ask of a model: its own answers, or if there is a direction, their sum along it.
+priv struct Along {
+    on: bool
+    by: Vec<f64>
+    /// Where the model has entries in df/dp, and in the second derivatives by the parameters.
+    own: Pattern
+    curved: Pattern
+}
+
+fn Along.none() -> Along { Along { on: false, by: [], own: Pattern { starts: [], rows: [] }, curved: Pattern { starts: [], rows: [] } } }
+
+fn Along.new<P: Problem>(p: P, by: [f64]) -> Along { Along { on: true, by: by.to_vec(), own: p.parameter_pattern(), curved: p.curve_parameter_pattern() } }
+
+/// How many columns there are.
+fn Along.columns<P: Problem>(a: Along, p: P) -> u64 { if a.on { 1 } else { p.parameters() } }
+
+/// The pattern of the columns, if that of the model is `own`. A sum can have numbers everywhere.
+fn Along.pattern(a: Along, n: u64, move own: Pattern) -> Pattern {
+    if !a.on { return own }
+    let rows = Vec.with_capacity<u64>(n)
+    for i in 0..n { rows.push(i) }
+    Pattern { starts: [0, n], rows }
+}
+
+/// Puts the sum of the columns in `all`, a matrix with the pattern `own`, in `out`. An entry that is not finite spoils only its own derivative
+/// on the way back, so the sum leaves it out.
+priv fn sum_columns(by: [f64], own: Pattern, all: [f64], mut out: [f64]) {
+    std.slice.fill(mut out, 0.0)
+    for j in 0..by.len() { for e in own.starts[j]..own.starts[j + 1] { if all[e].is_finite() { out[own.rows[e]] += by[j] * all[e] } } }
+}
+
+fn Along.by_parameters<P: Problem>(a: Along, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64], mut out: [f64]) -> bool {
+    if !a.on { return by_parameters(mut p, ask, t, y, mut out) }
+    let all = Vec.filled(a.own.rows.len(), 0.0f64)
+    if !by_parameters(mut p, ask, t, y, mut all) { return false }
+    sum_columns(a.by, a.own, all, mut out)
+    true
+}
+
+fn Along.curve_by_parameters<P: Problem>(a: Along, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, both: [f64], mut out: [f64]) -> bool {
+    if !a.on { return curve_by_parameters(mut p, ask, t, both, mut out) }
+    let all = Vec.filled(a.curved.rows.len(), 0.0f64)
+    if !curve_by_parameters(mut p, ask, t, both, mut all) { return false }
+    sum_columns(a.by, a.curved, all, mut out)
+    true
+}
+
+/// How many numbers `event_slope` or `stop_slope` fill in, if `before` others come before those of the parameters.
+fn Along.room<P: Problem>(a: Along, p: P, before: u64) -> Vec<f64> { Vec.filled(before + p.parameters(), 0.0f64) }
+
+/// From such numbers, those of the columns: the same, or `before` of them and the sum of the rest.
+fn Along.slopes(a: Along, before: u64, move all: Vec<f64>) -> Vec<f64> {
+    if !a.on { return all }
+    let sum = 0.0f64
+    for j in 0..a.by.len() {
+        let v = all[before + j] * a.by[j]
+        if v.is_finite() { sum += v }
+    }
+    let out = all[0..before].to_vec()
+    out.push(sum)
+    out
+}
+
+/// The columns on their way through a jump, one for each parameter.
+priv struct Jump { shifts: Vec<f64>, columns: Vec<f64> }
+
+/// Before a jump, which wants one column for each parameter. It is linear, so the one we have can stand in for the column of one
+/// parameter, and after the jump the sum is right again.
+fn Along.spread(a: Along, shift: [f64], columns: [f64], n: u64) -> Jump {
+    if !a.on { return Jump { shifts: shift.to_vec(), columns: columns.to_vec() } }
+    let many = a.by.len()
+    let g = Jump { shifts: Vec.filled(many, 0.0f64), columns: Vec.filled(many * n, 0.0f64) }
+    if many == 0 { return g }
+    let j: u64 = 0
+    for i in 1..many { if a.by[i].abs() >= a.by[j].abs() { j = i } }
+    g.shifts[j] = shift[0] / a.by[j]
+    for i in 0..n { g.columns[j * n + i] = columns[i] / a.by[j] }
+    g
+}
+
+/// After the jump: back to the columns we have.
+fn Along.gather(a: Along, g: Jump, n: u64, mut columns: [f64]) {
+    if !a.on {
+        copy(mut columns, g.columns)
+        return
+    }
+    if a.by.len() == 0 { return }
+    std.slice.fill(mut columns, 0.0)
+    for k in 0..a.by.len() { for i in 0..n { if g.columns[k * n + i].is_finite() { columns[i] += a.by[k] * g.columns[k * n + i] } } }
+}

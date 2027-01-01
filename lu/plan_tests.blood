@@ -1,0 +1,117 @@
+/// The order of the columns and the scratch memory of a plan, against the same rules written in the simplest way.
+namespace lu
+
+/// Column by column: each goes behind the children that are not larger.
+priv fn simple_postorder(n: u64, parent: [u64], count: [u64]) -> Vec<u64> {
+    let children = Vec.from_fn(n + 1, { _ => Vec.new<u64>() })
+    for i in 0..n {
+        let p = if parent[i] == NONE { n } else { parent[i] }
+        let place: u64 = 0
+        while place < children[p].len() && count[children[p][place]] <= count[i] { place += 1 }
+        let list = children[p].clone()
+        list.push(i)
+        for k in place..list.len() - 1 { list[k + 1] = children[p][k] }
+        list[place] = i
+        children[p] = list
+    }
+    let out = Vec.new<u64>()
+    walk(n, children, mut out)
+    out
+}
+
+priv fn walk(x: u64, children: [Vec<u64>], mut out: Vec<u64>) {
+    for child in children[x] {
+        walk(child, children, mut out)
+        out.push(child)
+    }
+}
+
+/// With a list of the parts in use, by place: (begin, end, block).
+priv fn simple_scratch(sizes: [u64], kids_at: [u64], kids: [u64]) -> (Vec<u64>, u64) {
+    let live = Vec.new<(u64, u64, u64)>()
+    let (places, len) = (Vec.new<u64>(), 0u64)
+    for b in 0..sizes.len() {
+        let (at, slot) = (0u64, 0u64)
+        while slot < live.len() && live[slot].0 < at + sizes[b] {
+            at = live[slot].1
+            slot += 1
+        }
+        places.push(at)
+        len = std.num.max(len, at + sizes[b])
+        let kept = Vec.new<(u64, u64, u64)>()
+        for i in 0..=live.len() {
+            if i == slot && sizes[b] > 0 { kept.push((at, at + sizes[b], b)) }
+            if i < live.len() && !kids[kids_at[b]..kids_at[b + 1]].to_vec().contains(live[i].2) { kept.push(live[i]) }
+        }
+        live = kept
+    }
+    (places, len)
+}
+
+/// Each pair is an entry on both sides of the diagonal, which is there too.
+priv fn same_as_simple(n: u64, pairs: [(u64, u64)]) {
+    let has = Vec.filled(n * n, false)
+    for i in 0..n { has[i * n + i] = true }
+    for (i, j) in pairs {
+        has[i * n + j] = true
+        has[j * n + i] = true
+    }
+    let (starts, rows): (Vec<u64>, Vec<u64>) = ([0], [])
+    for j in 0..n {
+        for i in 0..n { if has[j * n + i] { rows.push(i) } }
+        starts.push(rows.len())
+    }
+    // A good order, and a bad one that fills the factors.
+    let any = Vec.from_fn(n, { i => i })
+    let state: u64 = 7
+    for i in 1..n {
+        state = mix(state)
+        any.swap(i, (state >> 20) % (i + 1))
+    }
+    for order in [best_order(n, starts, rows), any] {
+        let a = upper(n, starts, rows, inverse(order))
+        let parent = tree(n, a)
+        let count = counts(n, a, parent)
+        assert postorder(n, parent, count) == simple_postorder(n, parent, count)
+        let p = plan(n, starts, rows, order)
+        let sizes = Vec.from_fn(p.blocks, { b => (p.rows_at[b + 1] - p.rows_at[b]) * (p.rows_at[b + 1] - p.rows_at[b]) })
+        assert simple_scratch(sizes, p.kids_at, p.kids) == (p.s_at, p.s_len)
+    }
+}
+
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 { x * 6364136223846793005 + 1442695040888963407 }
+
+test "the order of the columns and the scratch memory follow the simple rules" {
+    let (chain, hub, grid, full): (Vec<(u64, u64)>, Vec<(u64, u64)>, Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [], [], [])
+    let (n, side) = (225u64, 15u64)
+    for i in 1..n {
+        chain.push((i - 1, i))
+        hub.push((0, i))
+        hub.push((i - 1, i))
+        if i % side > 0 { grid.push((i - 1, i)) }
+        if i >= side { grid.push((i - side, i)) }
+    }
+    for i in 0u64..40 { for j in 0..i { full.push((i, j)) } }
+    same_as_simple(n, chain)
+    same_as_simple(n, hub)
+    same_as_simple(n, grid)
+    same_as_simple(40, full)
+    // Random ones, from empty to nearly full. Some columns have many more entries than others.
+    let state: u64 = 1
+    for _ in 0u64..200 {
+        state = mix(state)
+        let n = 1 + (state >> 20) % 60
+        state = mix(state)
+        let pairs = Vec.new<(u64, u64)>()
+        for _ in 0..(state >> 20) % (4 * n) {
+            state = mix(state)
+            let most = 1 + (state >> 20) % n
+            state = mix(state)
+            let i = (state >> 20) % n
+            state = mix(state)
+            pairs.push((i, (state >> 20) % most))
+        }
+        same_as_simple(n, pairs)
+    }
+}

@@ -1,0 +1,239 @@
+/// Several answers at one instant in a DAE: each one reads a state on the constraints.
+namespace bde
+
+/// What an answer does.
+@derive(Copy, Eq)
+priv enum Change { Nothing, TripleX, AddZ }
+
+/// `x' = r`, `z = x^2`, and `w' = z / 10`. As a DAE `z` is a state, held by `0 = z - x^2`; otherwise it is computed where it is needed, and its
+/// place holds 0. Where `x` reaches 2 there is an event for each of `events`, and at the time `T` a dose for each of `doses`. The parameters
+/// are r and T. With `clock` the events are at the time `T` too, exactly. If `z` goes over 20, a switch adds 5 to what `AddZ` gives.
+@derive(Copy)
+priv struct Balance { dae: bool, r: f64, time: f64, moves: bool, events: [Change; 2], doses: [Change; 2], given: u64, on: bool, switches: bool, clock: bool }
+priv fn Balance.new(dae: bool, r: f64, events: [Change; 2], doses: [Change; 2]) -> Balance { Balance { dae, r, time: 1.0, moves: true, events, doses, given: 0, on: false, switches: false, clock: false } }
+priv fn Balance.z(p: Balance, y: [f64]) -> f64 { if p.dae { y[1] } else { y[0] * y[0] } }
+priv fn Balance.change(p: Balance, what: Change, mut y: [f64]) {
+    match what {
+        .TripleX => { y[0] *= 3.0 }
+        .AddZ => { y[2] += p.z(y) + if p.on { 5.0 } else { 0.0 } }
+        .Nothing => {}
+    }
+}
+/// The same for a column, at the state `y` before.
+priv fn Balance.change_column(p: Balance, what: Change, y: [f64], mut s: [f64]) {
+    match what {
+        .TripleX => { s[0] *= 3.0 }
+        .AddZ => { s[2] += if p.dae { s[1] } else { 2.0 * y[0] * s[0] } }
+        .Nothing => {}
+    }
+}
+priv fn Balance.change_back(p: Balance, what: Change, y: [f64], mut by: [f64]) {
+    match what {
+        .TripleX => { by[0] *= 3.0 }
+        .AddZ => { if p.dae { by[1] += by[2] } else { by[0] += 2.0 * y[0] * by[2] } }
+        .Nothing => {}
+    }
+}
+impl Problem for Balance {
+    fn size(p: Balance) -> u64 { 3 }
+    fn autonomous(p: Balance) -> bool { !p.clock }
+    fn memory_size(p: Balance) -> Option<u64> { .Some(0) }
+    fn rhs(mut p: Balance, t: f64, y: [f64], mut out: [f64]) {
+        out[0] = p.r
+        out[1] = if p.dae { y[1] - y[0] * y[0] } else { 0.0 }
+        out[2] = 0.1 * p.z(y)
+    }
+    fn jacobian(mut p: Balance, t: f64, y: [f64], mut out: [f64]) -> bool {
+        std.slice.fill(mut out, 0.0)
+        if p.dae {
+            out[1] = -2.0 * y[0]
+            out[4] = 1.0
+            out[5] = 0.1
+        } else {
+            out[2] = 0.2 * y[0]
+        }
+        true
+    }
+    fn time_slope(mut p: Balance, t: f64, y: [f64], mut out: [f64]) -> bool {
+        std.slice.fill(mut out, 0.0)
+        true
+    }
+    fn curve(mut p: Balance, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool {
+        out[0] = if p.dae { -2.0 * k[0] } else { 0.2 * k[0] }
+        true
+    }
+    fn curve_pattern(p: Balance) -> Pattern { Pattern { starts: [0, 1, 1, 1], rows: [if p.dae { 1 } else { 2 }] } }
+    fn curve_by_parameters(mut p: Balance, t: f64, y: [f64], k: [f64], tau: f64, mut out: [f64]) -> bool { true }
+    fn mass(p: Balance, mut out: [f64]) -> bool {
+        std.slice.fill(mut out, 0.0)
+        out[0] = 1.0
+        out[8] = 1.0
+        p.dae
+    }
+    fn parameters(p: Balance) -> u64 { 2 }
+    fn parameter_pattern(p: Balance) -> Pattern { Pattern { starts: [0, 1, 1], rows: [0] } }
+    fn by_parameters(mut p: Balance, t: f64, y: [f64], mut out: [f64]) -> bool {
+        out[0] = 1.0
+        true
+    }
+    fn events(p: Balance) -> u64 { 3 }
+    fn event(mut p: Balance, t: f64, y: [f64], mut out: [f64]) {
+        for i in 0u64..2 { out[i] = if p.events[i] == .Nothing { 1.0 } else if p.clock { t - p.time } else { y[0] - 2.0 } }
+        out[2] = if p.switches { p.z(y) - 20.0 } else { 1.0 }
+    }
+    fn event_slope(mut p: Balance, i: u64, t: f64, y: [f64], mut out: [f64]) {
+        std.slice.fill(mut out, 0.0)
+        if p.clock {
+            out[0] = 1.0
+            out[5] = -1.0
+        } else {
+            out[1] = 1.0
+        }
+    }
+    fn on_event(mut p: Balance, i: u64, t: f64, mut y: [f64]) -> bool {
+        if i < 2 { p.change(p.events[i], mut y) }
+        true
+    }
+    fn after_event(mut p: Balance, i: u64, t: f64, y: [f64], shift: [f64], mut columns: [f64]) {
+        for j in 0..columns.len() / 3 { p.change_column(p.events[i], y, mut columns[3 * j..3 * j + 3]) }
+    }
+    fn back_event(mut p: Balance, i: u64, t: f64, y: [f64], mut by: [f64], mut gradient: [f64]) -> f64 {
+        p.change_back(p.events[i], y, mut by)
+        0.0
+    }
+    fn on_side(mut p: Balance, i: u64, above: bool, t: f64, y: [f64]) -> bool {
+        if i < 2 || p.on == above { return false }
+        p.on = above
+        true
+    }
+    fn next_stop(p: Balance, t: f64) -> f64 { if p.given < 2 && p.doses[p.given] != .Nothing { p.time } else { std.f64.INFINITY } }
+    fn on_stop(mut p: Balance, t: f64, mut y: [f64]) {
+        p.change(p.doses[p.given], mut y)
+        p.given += 1
+    }
+    fn stop_slope(mut p: Balance, t: f64, mut out: [f64]) { out[1] = if p.moves { 1.0 } else { 0.0 } }
+    fn after_stop(mut p: Balance, t: f64, y: [f64], shift: [f64], mut columns: [f64]) {
+        for j in 0..columns.len() / 3 { p.change_column(p.doses[p.given], y, mut columns[3 * j..3 * j + 3]) }
+    }
+    fn back_stop(mut p: Balance, i: u64, t: f64, y: [f64], mut by: [f64], mut gradient: [f64]) -> f64 {
+        p.change_back(p.doses[i], y, mut by)
+        0.0
+    }
+}
+
+/// `w` at t = 2 from x = 1, and its derivatives by r, T and the first `x`: with columns, and on the way back.
+priv fn w_and_slopes(method: Method, p: Balance) -> (f64, Vec<f64>, Vec<f64>) {
+    let tol = same_error(method, 1e-9)
+    let o = Options { rtol: tol, atol: tol }
+    let w = Stiff.new(p)
+    let z = if p.dae { 1.0 } else { 0.0 }
+    let model = p
+    let y: Vec<f64> = [1.0, z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let none = Saves.none()
+    assert integrate(method, mut model, mut y, 0.0, 2.0, o, mut w, mut none).status == .Success
+    model = p
+    let end: Vec<f64> = [1.0, z, 0.0]
+    let saves = Saves.recorded([2.0])
+    assert integrate(method, mut model, mut end, 0.0, 2.0, o, mut w, mut saves).status == .Success
+    assert (end[2] - y[2]).abs() < 1e-6
+    let (first, gradient) = (Vec.filled(3u64, 0.0f64), Vec.filled(2u64, 0.0f64))
+    assert saves.tape.back(mut model, never, mut w, [2.0], [0.0, 0.0, 1.0], 1e-14, mut first, mut gradient)
+    (end[2], [y[5], y[8]], [gradient[0], gradient[1], first[0]])
+}
+
+/// The integral of `z / 10` while `x` goes from `a` to `b` with the slope `r`.
+priv fn area(a: f64, b: f64, r: f64) -> f64 { (b * b * b - a * a * a) / (30.0 * r) }
+
+test "at one instant, each answer in a DAE reads a state on the constraints" {
+    let no: [Change; 2] = [.Nothing, .Nothing]
+    let (up, down) = ([Change.TripleX, Change.AddZ], [Change.AddZ, Change.TripleX])
+    let (one, last) = ([Change.TripleX, Change.Nothing], [Change.AddZ, Change.Nothing])
+    // With r = 0.8 the events are at t = 1.25, and x ends at 6.6. With r = 1, x is 2 at the time of the doses.
+    let after = area(1.0, 2.0, 0.8) + area(6.0, 6.6, 0.8)
+    let dosed = area(1.0, 2.0, 1.0) + area(6.0, 7.0, 1.0)
+    for method in FOR_DAES {
+        for (r, events, doses, exact) in [(0.8f64, up, no, after + 36.0), (0.8, down, no, after + 4.0), (1.0, no, up, dosed + 36.0), (1.0, no, down, dosed + 4.0), (1.0, one, last, dosed + 36.0)] {
+            // An event and a dose can only be at exactly the same time if the event is given by the time.
+            let model = Balance.new(true, r, events, doses)
+            model.clock = events[0] != .Nothing && doses[0] != .Nothing
+            let ode = model
+            ode.dae = false
+            let (w, forward, back) = w_and_slopes(method, model)
+            let (w_ode, forward_ode, back_ode) = w_and_slopes(method, ode)
+            assert (w - exact).abs() < 1e-6 && (w_ode - exact).abs() < 1e-6
+            for j in 0u64..2 {
+                assert (forward[j] - forward_ode[j]).abs() < 1e-5
+                assert (forward[j] - back[j]).abs() < 1e-5
+            }
+            for j in 0u64..3 { assert (back[j] - back_ode[j]).abs() < 1e-5 }
+        }
+    }
+}
+
+test "a switch that turns between two answers counts for the second one" {
+    let no: [Change; 2] = [.Nothing, .Nothing]
+    let up: [Change; 2] = [.TripleX, .AddZ]
+    let exact = area(1.0, 2.0, 1.0) + area(6.0, 7.0, 1.0) + 36.0 + 5.0
+    for method in FOR_DAES {
+        let tol = same_error(method, 1e-9)
+        for doses in [false, true] {
+            let model = Balance.new(true, 1.0, if doses { no } else { up }, if doses { up } else { no })
+            model.switches = true
+            let p = model
+            let w = Stiff.new(p)
+            let y: Vec<f64> = [1.0, 1.0, 0.0]
+            let none = Saves.none()
+            assert integrate(method, mut p, mut y, 0.0, 2.0, Options { rtol: tol, atol: tol }, mut w, mut none).status == .Success
+            assert p.on && (y[2] - exact).abs() < 1e-6
+            // The time of the switch is not known to the derivatives. After doses the way back still has all the others.
+            p = model
+            y = [1.0, 1.0, 0.0]
+            let saves = Saves.recorded([2.0])
+            let r = integrate(method, mut p, mut y, 0.0, 2.0, Options { rtol: tol, atol: tol }, mut w, mut saves)
+            assert r.status == (if doses { Status.Success } else { Status.NoDerivative })
+            if !doses { continue }
+            let (first, gradient) = (Vec.filled(3u64, 0.0f64), Vec.filled(2u64, 0.0f64))
+            assert saves.tape.back(mut p, never, mut w, [2.0], [0.0, 0.0, 1.0], 1e-14, mut first, mut gradient)
+            // By the first x: 9 (x + t)^2 from the dose on, and (x + t)^2 / 10 before it.
+            assert gradient[1].is_nan()
+            assert (first[0] - (0.3 + 36.0 + 3.9)).abs() < 1e-5
+        }
+    }
+}
+
+/// `x' = 1` and `0 = z^2 + x - 4`, which has no `z` above `x = 4`. Where `x` is 2, one event adds 5 and the next one takes 6 away.
+@derive(Copy)
+priv struct Narrow { together: bool }
+impl Problem for Narrow {
+    fn size(p: Narrow) -> u64 { 2 }
+    fn autonomous(p: Narrow) -> bool { true }
+    fn rhs(mut p: Narrow, t: f64, y: [f64], mut out: [f64]) {
+        out[0] = 1.0
+        out[1] = y[1] * y[1] + y[0] - 4.0
+    }
+    fn mass(p: Narrow, mut out: [f64]) -> bool {
+        out[0] = 1.0
+        true
+    }
+    fn events(p: Narrow) -> u64 { if p.together { 1 } else { 2 } }
+    fn event(mut p: Narrow, t: f64, y: [f64], mut out: [f64]) { std.slice.fill(mut out, y[0] - 2.0) }
+    fn on_event(mut p: Narrow, i: u64, t: f64, mut y: [f64]) -> bool {
+        if i == 0 { y[0] += 5.0 }
+        if i == 1 || p.together { y[0] -= 6.0 }
+        true
+    }
+}
+
+test "two changes that fit only together have to be one event" {
+    for method in FOR_DAES {
+        for together in [false, true] {
+            let p = Narrow { together }
+            let w = Stiff.new(p)
+            let y: Vec<f64> = [1.0, 3.0f64.sqrt()]
+            let none = Saves.none()
+            let r = integrate(method, mut p, mut y, 0.0, 1.5, Options {}, mut w, mut none)
+            assert r.status == (if together { Status.Success } else { Status.Inconsistent })
+            assert together || (r.t - 1.0).abs() < 1e-5
+        }
+    }
+}

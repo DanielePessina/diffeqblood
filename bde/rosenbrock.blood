@@ -1,0 +1,465 @@
+/// Rosenbrock methods: implicit, but each stage is one linear solve. All stages of a step share one
+/// factorisation. E. Hairer and G. Wanner, Solving Ordinary Differential Equations II, section IV.7.
+namespace bde
+
+/// Everything that a stiff solve needs to remember. Make it once per model and use it for many solves.
+pub struct Stiff {
+    linear: Linear
+    /// The stages, or the history of a multistep method, one state after another. For Rosenbrock methods, then the stages of the columns.
+    k: Vec<f64>
+    y1: Vec<f64>
+    f: Vec<f64>
+    /// df/dt.
+    ft: Vec<f64>
+    b: Vec<f64>
+    r: Vec<f64>
+    zero: Vec<f64>
+    /// For BDF without factors. Empty until then.
+    gmres: Gmres
+}
+
+pub fn Stiff.new<P: Problem>(p: P) -> Stiff {
+    let n = p.size()
+    let z = Vec.filled(n, 0.0f64)
+    Stiff { linear: Linear.new<P>(p), k: [], y1: z.clone(), f: z.clone(), ft: z.clone(), b: z.clone(), r: z.clone(), zero: move z, gmres: Gmres.new() }
+}
+
+/// Plans the LU now, if this method needs one. A solve does it by itself; this is for a `Stiff` that threads will copy.
+pub fn Stiff.ready(mut w: Stiff, method: Method) { if !method.is_explicit() { w.linear.ready() } }
+
+/// Makes room for a state with `all` values. Sensitivities make it longer, and the solve before may have had them.
+fn Stiff.fit(mut w: Stiff, all: u64) {
+    if w.y1.len() == all { return }
+    w.y1 = Vec.filled(all, 0.0f64)
+    w.zero = Vec.filled(all, 0.0f64)
+}
+
+/// The stages of one step, from `f(t, y)`, `J` and factors that are ready. Leaves them in `k`, and in `f` the
+/// derivative at the last stage.
+/// False if the linear solves are too inaccurate.
+priv fn stages<M: Rosenbrock, P: Problem>(mut w: Stiff, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, h: f64, y: [f64], o: Options) -> bool {
+    let n = y.len()
+    let s = Rosenbrock.stages<M>()
+    // No method has more stages.
+    let c = [0.0f64; 20]
+    let size = (h * Rosenbrock.gamma<M>()).abs()
+    let refine = false
+    let plain = w.linear.mass.len() == 0
+    for i in 0..s {
+        // f at the state of this stage, which comes from the earlier ones.
+        if i > 0 {
+            for j in 0..i { c[j] = Rosenbrock.a<M>(i * s + j) }
+            sum_up(mut w.y1[0..n], y, w.k, c[0..i])
+            rhs(mut p, ask, t + Rosenbrock.at<M>(i) * h, w.y1[0..n], mut w.f)
+        }
+        // The right side: f, the earlier stages, and df/dt.
+        for j in 0..i { c[j] = Rosenbrock.c<M>(i * s + j) / h }
+        if plain {
+            sum_up(mut w.b, w.f, w.k, c[0..i])
+        } else {
+            sum_up(mut w.y1[0..n], w.zero[0..n], w.k, c[0..i])
+            w.linear.mass_times(w.y1[0..n], mut w.b)
+            for j in 0..n { w.b[j] += w.f[j] }
+        }
+        let d = h * Rosenbrock.d<M>(i)
+        if d != 0.0 { for j in 0..n { w.b[j] = std.f64.fma(d, w.ft[j], w.b[j]) } }
+        // Solve the linear system for the stage.
+        copy(mut w.k[i * n..(i + 1) * n], w.b)
+        w.linear.solve(mut w.k[i * n..(i + 1) * n])
+        // Check how exact the solution is, and improve it if needed.
+        if i == 0 || refine {
+            // Divided by `c` of `c M - J`, a residual is about the error it causes in the state.
+            w.linear.residual(w.k[i * n..(i + 1) * n], w.b, mut w.r)
+            let off = size * scaled_norm(w.r, y, y, o)
+            if !(off <= 1e-3) {
+                refine = true
+                w.linear.solve(mut w.r)
+                for j in 0..n { w.k[i * n + j] += w.r[j] }
+                // Still not good: give up.
+                w.linear.residual(w.k[i * n..(i + 1) * n], w.b, mut w.r)
+                if !(size * scaled_norm(w.r, y, y, o) <= 1e-2) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// The weight of each stage at `x` in 0..1 of a step, and the derivatives of the weights by `x`.
+priv fn stage_weights<M: Rosenbrock>(x: f64) -> ([f64; 20], [f64; 20]) {
+    let s = Rosenbrock.stages<M>()
+    let terms = Rosenbrock.dense_terms<M>()
+    // No method has more stages.
+    let c = [0.0f64; 20]
+    let slopes = [0.0f64; 20]
+    for j in 0..s {
+        let (sum, slope) = (0.0f64, 0.0f64)
+        for back in 0..terms {
+            slope = slope * x + sum
+            sum = sum * x + Rosenbrock.dense<M>((terms - 1 - back) * s + j)
+        }
+        c[j] = x * (1.0 - x) * sum
+        slopes[j] = (1.0 - 2.0 * x) * sum + x * (1.0 - x) * slope
+    }
+    (c, slopes)
+}
+
+/// The state at `x` in 0..1 of a step from `y0` to `y1`.
+fn between<M: Rosenbrock>(x: f64, y0: [f64], y1: [f64], k: [f64], mut out: [f64]) {
+    let c = stage_weights<M>(x).0
+    // The stages, plus a straight line between both states.
+    sum_up(mut out, y0, k, c[0..Rosenbrock.stages<M>()])
+    for i in 0..out.len() { out[i] += x * (y1[i] - y0[i]) }
+}
+
+/// Only the states `which` of it.
+priv fn between_some<M: Rosenbrock>(x: f64, which: [u64], y0: [f64], y1: [f64], k: [f64], mut out: [f64]) {
+    let c = stage_weights<M>(x).0
+    sum_up_some(which, mut out, y0, k, c[0..Rosenbrock.stages<M>()])
+    for i in which { out[i] += x * (y1[i] - y0[i]) }
+}
+
+/// The slope of that state in a step of size `h`. `zero` is a state of zeros.
+priv fn slope_between<M: Rosenbrock>(x: f64, h: f64, y0: [f64], y1: [f64], k: [f64], zero: [f64], mut out: [f64]) {
+    let c = stage_weights<M>(x).1
+    for j in 0..Rosenbrock.stages<M>() { c[j] /= h }
+    sum_up(mut out, zero, k, c[0..Rosenbrock.stages<M>()])
+    for i in 0..out.len() { out[i] += (y1[i] - y0[i]) / h }
+}
+
+/// The same for the columns behind the state too, if `out` has room for them. Their stages are behind those of the state in `k`.
+@inline(always)
+priv fn between_all<M: Rosenbrock>(x: f64, n: u64, y0: [f64], y1: [f64], k: [f64], mut out: [f64]) {
+    if out.len() == n {
+        between<M>(x, y0[0..n], y1[0..n], k, mut out)
+    } else {
+        between_wide<M>(x, n, y0, y1, k, mut out)
+    }
+}
+
+/// Kept apart, so that the compiler can put `between` into the loops of the plain solves.
+@inline(never)
+priv fn between_wide<M: Rosenbrock>(x: f64, n: u64, y0: [f64], y1: [f64], k: [f64], mut out: [f64]) {
+    between<M>(x, y0[0..n], y1[0..n], k, mut out[0..n])
+    between<M>(x, y0[n..], y1[n..], k[Rosenbrock.stages<M>() * n..], mut out[n..])
+}
+
+/// Why this solve cannot start, if so.
+priv fn refusal<M: Rosenbrock>(l: Linear, y: [f64], t0: f64, t1: f64, o: Options) -> Option<Status> {
+    let n = l.n
+    if n == 0 || !valid(o, n) || !t0.is_finite() || !t1.is_finite() || !all_finite(y) { return .Some(.BadInput) }
+    if l.singular && !Rosenbrock.for_daes<M>() { return .Some(.NotForDaes) }
+    .None
+}
+
+/// The last stage is evaluated at the new state, so its derivative starts the next step.
+priv fn last_is_first<M: Rosenbrock>() -> bool {
+    let s = Rosenbrock.stages<M>()
+    for j in 0..s { if Rosenbrock.a<M>((s - 1) * s + j) != Rosenbrock.b<M>(j) { return false } }
+    Rosenbrock.at<M>(s - 1) == 1.0
+}
+
+/// Where a solve stands between two attempts at a step. An attempt is `prepare`, then the stages, then `judge`;
+/// so that the stages can be those of one system, or of four systems at once.
+priv struct Progress {
+    r: Report
+    done: bool
+    t0: f64
+    t1: f64
+    dir: f64
+    h_max: f64
+    t: f64
+    h: f64
+    err_prev: f64
+    /// What is ready at `(t, y)`: the derivative `f0`, and the Jacobian with df/dt.
+    have_f: bool
+    have_j: bool
+    f0: Vec<f64>
+    restart: bool
+    rejected: bool
+    /// Why the last attempt failed.
+    trouble: Status
+    /// This attempt: its step size with a sign, where it ends, and whether that is as far as steps may go now.
+    step: f64
+    t_new: f64
+    last: bool
+    track: Track
+    /// Derivatives are wanted: forward in columns, or back over a tape. The columns are not in here: next to their arrays, which come from
+    /// the model, the compiler checks at each change of `track` who owns it. That costs small models with events 4% more instructions.
+    wanted: bool
+    /// The counters of `Linear` at the start.
+    before: (u64, u64, u64)
+}
+
+/// For input without a `refusal`.
+fn Progress.new<M: Rosenbrock, P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, y: [f64], t0: f64, t1: f64, o: Options, mut w: Stiff, mut save: Saves) -> Progress {
+    let (n, all) = (w.linear.n, y.len())
+    // Room for the state and the stages.
+    w.fit(all)
+    let room = std.num.max(Rosenbrock.stages<M>(), 2) * all
+    if w.k.len() < room { w.k = Vec.filled(room, 0.0) }
+    // Direction and length of the solve.
+    let dir = if t1 >= t0 { 1.0 } else { -1.0 }
+    let span = (t1 - t0).abs()
+    let r = Report { status: if t0 == t1 { .Success } else { .MaxSteps }, t: t0 }
+    // What watches events and saved times.
+    let track = Track.new(mut p, ask, t0, y)
+    // Derivatives: forward in columns, if `y` has them, or back over a tape.
+    let wanted = save.tape.on || all > n
+    track.speeds = Speeds.new(w.linear.mass.len() > 0, t1 - t0, o)
+    save.tape.clear(p, w.linear, t0, o.rtol)
+    if save.tape.on { Tape.for_rosenbrock<M, P>(mut save.tape, p) }
+    if t0 == t1 {
+        let _ = save.tape.start(mut p, ask, mut w.linear, t0, y, false)
+        Track.restart(mut track, mut p, ask, mut save, dir, t0, y, o)
+    }
+    Progress { r, done: t0 == t1, t0, t1, dir, h_max: if o.h_max > 0.0 { o.h_max.min(span) } else { span }, t: t0, h: 0.0, err_prev: 1e-4, have_f: false, have_j: false, f0: Vec.filled(n, 0.0f64), restart: t0 != t1, rejected: false, trouble: .StepTooSmall, step: 0.0, t_new: t0, last: false, track, wanted, before: (w.linear.evals, w.linear.jacobians, w.linear.factorisations) }
+}
+
+priv fn Progress.end(mut g: Progress, status: Status) {
+    g.r.status = status
+    g.done = true
+}
+
+/// After the last attempt: a DAE gets a consistent state also there. The report has the work that `Linear` counted.
+fn Progress.finish<P: Problem>(mut g: Progress, mut x: Bends, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut y: [f64], o: Options, mut w: Stiff, mut save: Saves) -> Report {
+    if g.restart && !Track.settle_end(mut g.track, mut w, mut p, ask, g.r.status, g.t, g.t1 - g.t0, mut y[0..w.linear.n], o) { g.r.status = .Inconsistent }
+    g.r.status = Sens.finish(mut x.sens, mut p, ask, mut w.linear, mut save.tape, g.r.status, g.restart, mut g.track, g.t, mut y)
+    if g.restart { Track.save_after(g.track, mut save, g.t, y, o) }
+    let r = g.r
+    r.evals += w.linear.evals - g.before.0
+    r.jacobians = w.linear.jacobians - g.before.1
+    r.factorisations = w.linear.factorisations - g.before.2
+    r
+}
+
+/// Chooses the next step, and makes the derivative and the Jacobian ready for it. False if the solve is over.
+fn Progress.prepare<M: Rosenbrock, P: Problem>(mut g: Progress, mut x: Bends, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut y: [f64], o: Options, mut w: Stiff, mut save: Saves) -> bool {
+    if g.done || g.r.accepted + g.r.rejected >= o.max_steps { return false }
+    let (t, n) = (g.t, w.linear.n)
+    // Go to the next stop, such as a dose, or to the end.
+    let stop = p.next_stop(t)
+    let goal = if g.dir * (stop - g.t1) < 0.0 && g.dir * (stop - t) > 0.0 { stop } else { g.t1 }
+    let left = (goal - t).abs()
+    // With a mass matrix: first move `y` onto the constraints.
+    if g.restart && w.linear.mass.len() > 0 {
+        if !Track.settle(mut g.track, mut w, mut p, ask, t, g.dir * left, mut y[0..n], o) {
+            g.end(.Inconsistent)
+            return false
+        }
+        g.h = first_size(w.ft, y[0..n], t, left, o)
+    }
+    if g.wanted && Track.spoiled(mut g.track, mut save.tape, t) {
+        g.end(.NoDerivative)
+        return false
+    }
+    // f at this state, if it is not known already.
+    if !g.have_f {
+        rhs(mut p, ask, t, y[0..n], mut g.f0)
+        g.r.evals += 1
+        g.have_f = true
+        if !all_finite(g.f0) {
+            g.end(.NonFinite)
+            return false
+        }
+    }
+    // Start afresh: at the beginning, and after an event or a stop.
+    if g.restart {
+        g.restart = false
+        // The derivatives of the states without a rate. Only for them the tape needs the slopes here.
+        if g.wanted {
+            if Sens.begin(mut x.sens, mut p, ask, mut w.linear, mut save.tape, w.linear.singular, t, mut y) is .Some(status) {
+                g.end(status)
+                return false
+            }
+        }
+        Track.restart(mut g.track, mut p, ask, mut save, g.dir, t, y, o)
+        // A stop at the very start, such as a first dose: answer it, and start again from there.
+        if t == g.t0 && p.next_stop(t) == t {
+            Track.stop(mut g.track, mut p, ask, mut save, t, mut y)
+            g.restart = true
+            g.have_f = false
+            return g.prepare<M, P>(mut x, mut p, ask, mut y, o, mut w, mut save)
+        }
+        g.err_prev = 1e-4
+        // Choose the first step size.
+        if o.h0 > 0.0 { g.h = o.h0 } else if w.linear.mass.len() == 0 {
+            copy(mut w.k[0..n], g.f0)
+            g.h = initial_step({ tt, yy, out => rhs(mut p, ask, tt, yy, mut out) }, t, g.dir, left, Rosenbrock.order<M>(), y[0..n], mut w.k, mut w.y1[0..n], o)
+            g.r.evals += 1
+        }
+        g.h = g.h.min(g.h_max)
+    }
+    // Do not step past the goal, and avoid a tiny last step.
+    g.last = g.h >= left * (1.0 - 1e-9)
+    let step = if g.last { left } else if g.h > 0.5 * left && g.h < left { 0.5 * left } else { g.h }
+    // Give up if the step is lost in the rounding of t.
+    if !g.last && step <= least_step(t) {
+        g.end(g.trouble)
+        return false
+    }
+    // The step to try, and the Jacobian (df/dy) for it.
+    g.step = g.dir * step
+    g.t_new = if g.last { goal } else { t + g.step }
+    if !g.have_j { g.differentiate(mut p, ask, y[0..n], o, mut w) }
+    !g.done
+}
+
+/// Brings `J` and df/dt to `(t, y)`. Derivatives need both from the model.
+priv fn Progress.differentiate<P: Problem>(mut g: Progress, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, y: [f64], o: Options, mut w: Stiff) {
+    g.have_j = true
+    w.linear.differentiate(mut p, ask, g.t, y, g.f0, o)
+    if g.wanted && w.linear.differenced { g.end(.NoSensitivities) }
+    // df/dt is zero, or comes from the model, or from a difference.
+    if p.autonomous() {
+        std.slice.fill(mut w.ft, 0.0)
+        return
+    }
+    if time_slope(mut p, ask, g.t, y, mut w.ft) { return }
+    if g.wanted { g.end(.NoSensitivities) }
+    let dt = g.dir * std.f64.EPSILON.sqrt() * g.t.abs().max(g.step.abs())
+    dt = (g.t + dt) - g.t
+    rhs(mut p, ask, g.t + dt, y, mut w.ft)
+    g.r.evals += 1
+    for j in 0..y.len() { w.ft[j] = (w.ft[j] - g.f0[j]) / dt }
+}
+
+/// The factors, the stages, the new state in `w.y1`, and its estimated error. No error if a matrix was no good.
+priv fn try_step<M: Rosenbrock, P: Problem>(mut g: Progress, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, y: [f64], o: Options, mut w: Stiff) -> Option<f64> {
+    let s = Rosenbrock.stages<M>()
+    let n = y.len()
+    copy(mut w.f, g.f0)
+    g.r.evals += s - 1
+    // Factor the matrix, and solve for the stages.
+    if !w.linear.factor(ask, 1.0 / (g.step * Rosenbrock.gamma<M>())) { return .None }
+    if !stages<M, P>(mut w, mut p, ask, g.t, g.step, y, o) { return .None }
+    // The weights of the stages in the new state and in the error estimate.
+    let b = [0.0f64; 20]
+    let e = [0.0f64; 20]
+    for j in 0..s {
+        b[j] = Rosenbrock.b<M>(j)
+        e[j] = Rosenbrock.e<M>(j)
+    }
+    // The new state, and its estimated error.
+    sum_up(mut w.y1[0..n], y, w.k, b[0..s])
+    sum_up(mut w.r, w.zero[0..n], w.k, e[0..s])
+    .Some(scaled_norm(w.r, y, w.y1[0..n], o))
+}
+
+/// Where a state inside the step is needed, that has to be good enough too. If so, this puts in `track.d` what
+/// has to be solved with the factors of this attempt, and then goes to `error_between`.
+fn Progress.look_between<M: Rosenbrock, P: Problem>(mut g: Progress, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, y: [f64], err: f64, mut w: Stiff, save: Saves) -> bool {
+    if !(err <= 1.0) { return false }
+    // Is a state inside the step needed, or can the usual estimate miss an error?
+    let needed = Track.inside(mut g.track, mut p, ask, save, g.dir, g.t, g.t_new, w.y1, { x, out => between_all<M>(x, w.linear.n, y, w.y1, w.k, mut out) }, { x, which, out => between_some<M>(x, which, y[0..w.linear.n], w.y1, w.k, mut out) })
+    if !needed && (p.autonomous() || !Rosenbrock.blind_to_time<M>()) { return false }
+    // If so, see how much the polynomial inside the step misses the equation.
+    let n = w.linear.n
+    slope_between<M>(LOOK, g.step, y[0..n], w.y1[0..n], w.k, w.zero[0..n], mut w.r)
+    Track.defect(mut g.track, mut p, ask, w.linear, g.t, g.step, { x, out => between_all<M>(x, w.linear.n, y, w.y1, w.k, mut out) }, w.r)
+    g.r.evals += 1
+    true
+}
+
+fn Progress.error_between<M: Rosenbrock>(g: Progress, y: [f64], w: Stiff, o: Options) -> f64 { BETWEEN * (1.0 / Rosenbrock.gamma<M>()).abs() * scaled_norm(g.track.d, y[0..w.linear.n], w.y1[0..w.linear.n], o) }
+
+/// Takes the step if its error is allowed, and chooses the size of the next one.
+fn Progress.judge<M: Rosenbrock, P: Problem>(mut g: Progress, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut y: [f64], found: Option<f64>, mut w: Stiff, mut save: Saves) {
+    // Constants of the step size control, a PI controller.
+    let q = (Rosenbrock.embedded_order<M>() + 1).to_f64()
+    let beta = 0.4 / q
+    let alpha = 1.0 / q - 0.75 * beta
+    let err = found ?? std.f64.INFINITY
+    let step = g.step.abs()
+    // Too large an error: try again with a shorter step.
+    if !(err <= 1.0) {
+        g.r.rejected += 1
+        g.rejected = true
+        g.h = step * if err.is_finite() { (0.9 * err.pow(-1.0 / q)).max(0.2) } else { 0.1 }
+        g.trouble = why_failed(found.is_none(), all_finite(w.b[0..w.linear.n]) && (found.is_none() || err.is_finite()))
+        return
+    }
+    // The step is good.
+    g.r.accepted += 1
+    g.accept<M, P>(mut p, ask, mut y, mut w, mut save)
+    if g.done { return }
+    // Choose the next step size from this error and the last one.
+    let e = err.max(1e-10)
+    let grow = (0.9 * e.pow(-alpha) * g.err_prev.pow(beta)).clamp(0.2, 8.0)
+    if g.rejected { grow = grow.min(1.0) }
+    g.h = (step * grow).min(g.h_max)
+    g.err_prev = e.max(1e-4)
+    g.rejected = false
+    g.trouble = .StepTooSmall
+}
+
+/// Goes to the end of the step, or to the first event in it.
+priv fn Progress.accept<M: Rosenbrock, P: Problem>(mut g: Progress, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut y: [f64], mut w: Stiff, mut save: Saves) {
+    // Note the step, with the derivatives at its stages.
+    let start = g.t
+    if save.tape.on && !Tape.rosenbrock_step<M, P>(mut save.tape, mut p, ask, mut w, g.t, g.t_new, g.step, y) {
+        g.end(.NoSensitivities)
+        return
+    }
+    // Save states, and find the first event in the step, if there is one.
+    let (after, at) = Track.step(mut g.track, mut p, ask, mut save, g.dir, g.t, g.t_new, w.y1, { x, out => between_all<M>(x, w.linear.n, y, w.y1, w.k, mut out) })
+    g.track.state(w.y1, mut y)
+    if save.tape.on && at == start { save.tape.drop_step() }
+    g.t = at
+    g.r.t = at
+    g.have_j = false
+    g.have_f = false
+    // After an event: end the solve, or start afresh from there.
+    if after != .Go {
+        g.r.events += g.track.count
+        g.restart = true
+    }
+    if after == .Stop {
+        g.end(.Stopped)
+        return
+    }
+    // At a stop, such as a dose, the model may change the state.
+    if g.last && at == g.t_new && at != g.t1 {
+        Track.stop(mut g.track, mut p, ask, mut save, at, mut y)
+        g.restart = true
+    }
+    // The last stage already has f for the next step.
+    if last_is_first<M>() && !g.restart {
+        copy(mut g.f0, w.f)
+        g.have_f = true
+    }
+    if at == g.t1 { g.end(.Success) }
+}
+
+/// Integrates `y` in place from `t0` to `t1`, in either direction, with method `M`. If `y` has columns for sensitivities behind the
+/// state, they are solved too; see `rosenbrock_sens.blood`.
+pub fn rosenbrock<M: Rosenbrock, P: Problem>(mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut y: [f64], t0: f64, t1: f64, o: Options, mut w: Stiff, mut save: Saves) -> Report {
+    if refusal<M>(w.linear, y, t0, t1, o) is .Some(status) { return Report { status, t: t0 } }
+    let sens = match Sens.ready(p, w.linear, save.tape, y.len(), 1.0) {
+        .Ok(s) => s
+        .Err(status) => { return Report { status, t: t0 } }
+    }
+    let along = sens.along.clone()
+    let x = Bends.new(p, move sens)
+    let g = Progress.new<M, P>(mut p, ask, y, t0, t1, o, mut w, mut save)
+    g.track.speeds.along = move along
+    // Each round is one attempt at a step.
+    while g.prepare<M, P>(mut x, mut p, ask, mut y, o, mut w, mut save) {
+        let err = try_step<M, P>(mut g, mut p, ask, y[0..w.linear.n], o, mut w)
+        // Where a state inside the step is needed, its error counts too.
+        if g.look_between<M, P>(mut p, ask, y, err ?? std.f64.INFINITY, mut w, save) {
+            w.linear.solve(mut g.track.d)
+            err = .Some(larger(err ?? 0.0, g.error_between<M>(y, w, o)))
+        }
+        // Now the columns, whose error counts too.
+        if x.sens.m > 0 && (err ?? std.f64.INFINITY) <= 1.0 {
+            let .Some(more) = Bends.step<M, P>(mut x, mut w, mut p, ask, g.t, g.step, y, o) else {
+                g.end(.NoSensitivities)
+                continue
+            }
+            err = .Some(larger(err ?? 0.0, more))
+        }
+        // Accept or reject the step, and choose the next step size.
+        g.judge<M, P>(mut p, ask, mut y, err, mut w, mut save)
+    }
+    g.finish(mut x, mut p, ask, mut y, o, mut w, mut save)
+}

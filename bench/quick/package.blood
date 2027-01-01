@@ -1,0 +1,6 @@
+Package {
+    name: "quick_bench"
+    caps: [.Stdio, .Fs, .Env, .Scheduler]
+    deps: [Dep { name: "bde" }, Dep { name: "models" }]
+    entry: "quick_bench.main"
+}

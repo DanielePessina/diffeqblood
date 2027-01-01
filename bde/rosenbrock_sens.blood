@@ -1,0 +1,255 @@
+/// Derivatives of the Rosenbrock methods, forward in columns and back over a tape. Both are those of the steps that were taken.
+///
+/// With `W = M / (h gamma) - J` and `J` at the start of the step, stage `i` solves
+///
+///     W k_i = f(Y_i) + h d_i df/dt + M sum_j c_ij k_j / h,    Y_i = y + sum_j a_ij k_j
+///
+/// So a small change `S` of `y` and of the parameters changes it by `K_i`, where
+///
+///     W K_i = J(Y_i) (S + sum_j a_ij K_j) + df/dp(Y_i) + M sum_j c_ij K_j / h + dD_i/dy S + dD_i/dp,    D_i = J k_i + h d_i df/dt
+///
+/// The last two terms are there because `W` and df/dt change too. They need second derivatives of the model, but only along the known
+/// numbers `k_i`. Without them the order falls to 1 or 2. The way back is the transpose of all this. A. Sandu and P. Miehe, Forward, Tangent
+/// Linear, and Adjoint Runge Kutta Methods in KPP-2.2 (2006); H. Zhang and A. Sandu, FATODE, SIAM Journal on Scientific Computing 36 (2014),
+/// C504.
+namespace bde
+
+/// dD/dy and dD/dp for one or more stages, one after another; see `Problem.curve`.
+priv struct Curves {
+    y: Pattern
+    p: Pattern
+    by_y: Vec<f64>
+    by_p: Vec<f64>
+    /// For how many stages.
+    count: u64
+    /// If the way back computes them: the numbers `k_i` of each stage instead.
+    k: Vec<f64>
+    along: Along
+}
+
+fn Curves.none() -> Curves { Curves { y: Pattern { starts: [], rows: [] }, p: Pattern { starts: [], rows: [] }, by_y: [], by_p: [], count: 0, k: [], along: Along.none() } }
+fn Curves.new<P: Problem>(p: P) -> Curves { Curves { y: p.curve_pattern(), p: p.curve_parameter_pattern(), by_y: [], by_p: [], count: 0, k: [], along: Along.none() } }
+
+/// Adds those at `(t, y)`, for the numbers `k` and `tau`. False if the model does not give them.
+fn Curves.add<P: Problem>(mut c: Curves, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64], k: [f64], tau: f64) -> bool {
+    let both = Vec.with_capacity<f64>(2 * y.len() + 1)
+    for v in y { both.push(v) }
+    for v in k { both.push(v) }
+    both.push(tau)
+    let (from, from_p) = (c.by_y.len(), c.by_p.len())
+    c.by_y.append_copy(Vec.filled(c.y.rows.len(), 0.0f64))
+    c.by_p.append_copy(Vec.filled(c.p.rows.len(), 0.0f64))
+    c.count += 1
+    if !curve(mut p, ask, t, both, mut c.by_y[from..]) { return false }
+    // The way back will say so. The solve itself needs no second derivatives.
+    if c.along.on { for e in from..c.by_y.len() { if !c.by_y[e].is_finite() { c.by_y[e] = 0.0 } } }
+    c.along.curve_by_parameters(mut p, ask, t, both, mut c.by_p[from_p..])
+}
+
+fn Curves.clear(mut c: Curves) {
+    c.by_y.truncate(0)
+    c.by_p.truncate(0)
+    c.count = 0
+}
+
+/// The coefficients `a_ij` or `c_ij` for the stages before `i`, each times `by`.
+priv fn earlier(coefficient: (u64) -> f64, i: u64, stages: u64, by: f64) -> Vec<f64> {
+    let c = Vec.with_capacity<f64>(i)
+    for j in 0..i { c.push(by * coefficient(i * stages + j)) }
+    c
+}
+
+/// Puts the state of stage `i` in `w.r`.
+priv fn Stiff.stage_at<M: Rosenbrock>(mut w: Stiff, i: u64, y: [f64]) { sum_up(mut w.r, y[0..w.linear.n], w.k, earlier({ e => Rosenbrock.a<M>(e) }, i, Rosenbrock.stages<M>(), 1.0)) }
+
+/// What the columns need in a step.
+priv struct Bends {
+    sens: Sens
+    /// For one stage: the columns of its state, its right sides, and what a solve left of them.
+    base: Vec<f64>
+    side: Vec<f64>
+    rest: Vec<f64>
+    zero: Vec<f64>
+    /// One over the error allowed in each number of the columns.
+    per: Vec<f64>
+    /// J at one stage.
+    jac: Vec<f64>
+    curves: Curves
+}
+
+fn Bends.none(move sens: Sens) -> Bends { Bends { sens, base: [], side: [], rest: [], zero: [], per: [], jac: [], curves: Curves.none() } }
+
+/// Empty, if there are no columns.
+fn Bends.new<P: Problem>(p: P, move s: Sens) -> Bends {
+    if s.m == 0 { return Bends.none(move s) }
+    let z = Vec.filled(s.n * s.m, 0.0f64)
+    let curves = Curves.new(p)
+    curves.p = s.along.pattern(s.n, curves.p.clone())
+    curves.along = s.along.clone()
+    Bends { sens: s, base: z.clone(), side: z.clone(), rest: z.clone(), per: z.clone(), zero: move z, jac: Vec.filled(p.pattern().rows.len(), 0.0f64), curves: move curves }
+}
+
+/// Solves the columns of a step whose stages are known, with the factors that they used, and puts those of the new state behind it in `w.y1`.
+/// Returns the largest error of a column, infinite if the factors are too inaccurate. None: the model does not give its derivatives.
+fn Bends.step<M: Rosenbrock, P: Problem>(mut x: Bends, mut w: Stiff, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, h: f64, y: [f64], o: Options) -> Option<f64> {
+    let (n, size, stages) = (x.sens.n, x.zero.len(), Rosenbrock.stages<M>())
+    Sens.allowed(x.sens, y[n..], o, mut x.per)
+    let refine = false
+    // All columns at the first stage, then at the next one.
+    let own = stages * n
+    for i in 0..stages {
+        let (first, last) = (own + i * size, own + (i + 1) * size)
+        // The derivatives of the model at this stage.
+        w.stage_at<M>(i, y)
+        let at = t + Rosenbrock.at<M>(i) * h
+        w.linear.jacobians += 1
+        if !jacobian(mut p, ask, at, w.r, mut x.jac) || !x.sens.along.by_parameters(mut p, ask, at, w.r, mut x.sens.by_p) { return .None }
+        x.curves.clear()
+        if !x.curves.add(mut p, ask, t, y[0..n], w.k[i * n..(i + 1) * n], h * Rosenbrock.d<M>(i)) { return .None }
+        // The right sides: first the stages before.
+        sum_up(mut x.base, y[n..], w.k[own..], earlier({ e => Rosenbrock.a<M>(e) }, i, stages, 1.0))
+        sum_up(mut x.side, x.zero, w.k[own..], earlier({ e => Rosenbrock.c<M>(e) }, i, stages, 1.0 / h))
+        for j in 0..x.sens.m {
+            let (from, to) = (j * n, (j + 1) * n)
+            for k in 0..n { x.side[from + k] *= x.sens.mass[k] }
+            // How f changes at this stage, then how `W` and df/dt do.
+            add_jac_times(w.linear.model, x.jac, x.base[from..to], mut x.side[from..to])
+            add_column(x.sens.pattern, x.sens.by_p, j, mut x.side[from..to])
+            add_jac_times(x.curves.y, x.curves.by_y, y[n + from..n + to], mut x.side[from..to])
+            add_column(x.curves.p, x.curves.by_p, j, mut x.side[from..to])
+        }
+        // Solve. Check the first stage, and improve all if it was not exact.
+        copy(mut w.k[first..last], x.side)
+        Sens.solve(mut x.sens, mut w.linear, mut w.k[first..last])
+        if (i == 0 || refine) && !x.improve(mut w.linear, mut w.k[first..last], h * Rosenbrock.gamma<M>(), mut refine) { return .Some(std.f64.INFINITY) }
+    }
+    // The new state and its error, as in `try_step`.
+    let (b, e) = (Vec.with_capacity<f64>(stages), Vec.with_capacity<f64>(stages))
+    for i in 0..stages {
+        b.push(Rosenbrock.b<M>(i))
+        e.push(Rosenbrock.e<M>(i))
+    }
+    sum_up(mut w.y1[n..], y[n..], w.k[own..], b)
+    sum_up(mut x.side, x.zero, w.k[own..], e)
+    .Some(worst(x.side, x.per, n))
+}
+
+/// Corrects the columns `k` of a stage until they solve their equations. `refine` tells whether that was needed. False if it did not work.
+priv fn Bends.improve(mut x: Bends, mut l: Linear, mut k: [f64], c: f64, mut refine: bool) -> bool {
+    let n = x.sens.n
+    for _ in 0u64..4 {
+        for j in 0..x.sens.m { l.residual(k[j * n..(j + 1) * n], x.side[j * n..(j + 1) * n], mut x.rest[j * n..(j + 1) * n]) }
+        // Times `c`, this is about the error it causes in the columns.
+        if c.abs() * worst(x.rest, x.per, n) <= 1e-6 { return true }
+        refine = true
+        Sens.solve(mut x.sens, mut l, mut x.rest)
+        for e in 0..k.len() { k[e] += x.rest[e] }
+    }
+    false
+}
+
+// Back.
+
+/// The tape is for this method and this model.
+fn Tape.for_rosenbrock<M: Rosenbrock, P: Problem>(mut k: Tape, p: P) {
+    let s = Rosenbrock.stages<M>()
+    k.curves = Curves.new(p)
+    k.table = Table { kind: .Rosenbrock, stages: s, gamma: Rosenbrock.gamma<M>(), a: [], middle: [] }
+    for i in 0..s * s {
+        k.table.a.push(Rosenbrock.a<M>(i))
+        k.table.c.push(Rosenbrock.c<M>(i))
+    }
+    for i in 0..s {
+        k.table.b.push(Rosenbrock.b<M>(i))
+        k.table.d.push(Rosenbrock.d<M>(i))
+    }
+    for i in 0..s * Rosenbrock.dense_terms<M>() { k.table.dense.push(Rosenbrock.dense<M>(i)) }
+}
+
+/// Notes a step from `t` to `t_new` that began at `y`. False if the model does not give its derivatives.
+fn Tape.rosenbrock_step<M: Rosenbrock, P: Problem>(mut k: Tape, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut w: Stiff, t: f64, t_new: f64, h: f64, y: [f64]) -> bool {
+    let (n, first) = (w.linear.n, k.curves.count == 0)
+    k.note_step(t_new, h, k.curves.count)
+    for i in 0..Rosenbrock.stages<M>() {
+        w.stage_at<M>(i, y)
+        if !Tape.keep_slopes(mut k, mut p, ask, mut w.linear, t + Rosenbrock.at<M>(i) * h, w.r) { return false }
+        if !Tape.keep_curves(mut k, mut p, ask, first && i == 0, t, y, w.k[i * n..(i + 1) * n], h * Rosenbrock.d<M>(i)) { return false }
+    }
+    true
+}
+
+/// The way back needs dD/dy and dD/dp of this stage. If it computes them, the first stage of a solve tells whether that will work.
+priv fn Tape.keep_curves<P: Problem>(mut k: Tape, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, first: bool, t: f64, y: [f64], own: [f64], tau: f64) -> bool {
+    if !k.again { return k.curves.add(mut p, ask, t, y, own, tau) }
+    k.curves.k.append_copy(own.to_vec())
+    k.curves.count += 1
+    if !first { return true }
+    let probe = Curves.new(p)
+    probe.add(mut p, ask, t, y, own, tau)
+}
+
+/// Gets dD/dy and dD/dp for all stages of the step `s`, whose J are there already. The first stage is at the start of the step, where these are taken.
+fn Tape.fetch_curves<P: Problem>(k: Tape, mut c: Curves, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, s: Note) -> bool {
+    let (n, last) = (k.n, s.k + k.table.stages)
+    c.clear()
+    if !k.again {
+        c.by_y.append_copy(k.curves.by_y[s.k * c.y.rows.len()..last * c.y.rows.len()].to_vec())
+        c.by_p.append_copy(k.curves.by_p[s.k * c.p.rows.len()..last * c.p.rows.len()].to_vec())
+        return true
+    }
+    let y = k.points[s.at * n..(s.at + 1) * n]
+    for i in s.k..last { if !c.add(mut p, ask, k.when[s.at], y, k.curves.k[i * n..(i + 1) * n], s.h * k.table.d[i - s.k]) { return false } }
+    true
+}
+
+/// `b.state` belongs to the time `t` in the step `s`: gives the stages and both states their shares, as in `between`.
+fn Tape.spread_rosenbrock(k: Tape, mut b: Back, s: Note, t: f64) {
+    let stages = k.table.stages
+    let (end, start) = (stages, stages + 1)
+    if t == s.t {
+        Back.give(mut b, end, 1.0)
+        return
+    }
+    let x = 1.0 + (t - s.t) / s.h
+    Back.give(mut b, start, 1.0 - x)
+    Back.give(mut b, end, x)
+    let terms = k.table.dense.len() / stages
+    for j in 0..stages {
+        let sum = 0.0f64
+        for back in 0..terms { sum = sum * x + k.table.dense[(terms - 1 - back) * stages + j] }
+        Back.give(mut b, j, x * (1.0 - x) * sum)
+    }
+}
+
+/// Back through a step. Takes the shares in `b.after`, and leaves in `b.state` the derivatives by the state at the start.
+@overflow(wrap)
+fn Tape.back_rosenbrock(k: Tape, mut b: Back, mut l: Linear, ask: (move Ask, f64, [f64], mut [f64]) -> bool, q: Slopes, curves: Curves, s: Note, pattern: Pattern, exact: f64, mut gradient: [f64]) -> bool {
+    let (n, stages) = (k.n, k.table.stages)
+    let (cy, cp) = (curves.y.rows.len(), curves.p.rows.len())
+    // The new state is the old one plus the stages.
+    let end = b.after[stages * n..(stages + 1) * n].to_vec()
+    for x in 0..n { b.state[x] = b.after[(stages + 1) * n + x] + end[x] }
+    for i in 0..stages { for x in 0..n { b.after[i * n + x] += k.table.b[i] * end[x] } }
+    // All stages have the matrix of the first one, and there are many: factors of their own pay.
+    b.have = false
+    for up in 0..stages {
+        let i = stages - 1 - up
+        copy(mut b.side, b.after[i * n..(i + 1) * n])
+        if !Back.solve(mut b, mut l, ask, q.jac[Slopes.first_j(q, s.at)..Slopes.last_j(q, s.at)], s.h * k.table.gamma, exact) { return false }
+        // Through f at this stage: to the state at the start, and to the stages before.
+        let own = Vec.filled(n, 0.0f64)
+        let at = s.at + i
+        times_jac(l.model, q.jac[Slopes.first_j(q, at)..Slopes.last_j(q, at)], 1.0, b.x, mut own)
+        times_by_p(pattern, q.by_p[Slopes.first_p(q, at)..], 1.0, b.x, mut gradient)
+        for x in 0..n { b.state[x] += own[x] }
+        for j in 0..i {
+            let (a, c) = (k.table.a[i * stages + j], k.table.c[i * stages + j] / s.h)
+            for x in 0..n { b.after[j * n + x] += a * own[x] + c * b.mass[x] * b.x[x] }
+        }
+        // Through `W` and df/dt.
+        times_jac(curves.y, curves.by_y[i * cy..(i + 1) * cy], 1.0, b.x, mut b.state)
+        times_by_p(curves.p, curves.by_p[i * cp..(i + 1) * cp], 1.0, b.x, mut gradient)
+    }
+    std.slice.fill(mut b.after, 0.0)
+    true
+}

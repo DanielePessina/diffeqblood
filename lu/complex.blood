@@ -1,0 +1,305 @@
+/// Sparse LU of a complex matrix, for a plan made by `plan`. Radau IIA needs one per step.
+///
+/// The steps are those of `factor.blood`. Real and imaginary parts are kept apart, because then a complex
+/// product is two real ones with twice as many inner terms, and the real kernel can do both:
+/// `re C -= [re A, -im A] [re B; im B]` and `im C -= [im A, re A] [re B; im B]`.
+namespace lu
+
+/// Half as many columns as a real product may have, since each counts twice.
+priv const HALF_DEPTH: u64 = 64
+
+/// The real and imaginary parts of L, U and one over the pivots. The swaps are in `re`.
+/// `re.pb` holds a packed B, `re.pa` and `im.pa` the two packed forms of A.
+pub struct Complex { re: Factors, im: Factors }
+
+pub fn Complex.new(p: Plan) -> Complex { Complex { re: Factors.new(p), im: Factors.new(p) } }
+
+/// Factors the matrix `re + i im`, whose entries are in the order of the pattern given to `plan`. As with
+/// `Factors`, rows are only swapped inside a block. False if a pivot is zero or not finite.
+pub fn Complex.factor(mut f: Complex, p: Plan, re: [f64], im: [f64]) -> bool requires re.len() == p.entries && im.len() == p.entries {
+    for b in 0..p.blocks {
+        // Collect the numbers of the block, then eliminate its columns.
+        assemble(mut f.re, p, re, b)
+        assemble(mut f.im, p, im, b)
+        let (w, r) = (p.first[b + 1] - p.first[b], p.rows_at[b + 1] - p.rows_at[b])
+        if !f.eliminate(w, r, p.u_at[b], p.l_at[b], p.s_at[b], p.first[b]) { return false }
+    }
+    true
+}
+
+/// Packs `m` rows of `k` numbers of `x`, each followed by the same row of `y` times `sign`.
+@overflow(wrap)
+priv fn pack_a_pair(mut out: [f64], x: [f64], y: [f64], sign: f64, at: u64, step: u64, m: u64, k: u64) {
+    let o: u64 = 0
+    let i: u64 = 0
+    while i < m {
+        let have = std.num.min(m - i, TALL)
+        pack_a(mut out[o..o + TALL * k], x, at + i * step, step, have, k)
+        o += TALL * k
+        pack_a(mut out[o..o + TALL * k], y, at + i * step, step, have, k)
+        if sign < 0.0 { for q in o..o + TALL * k { out[q] = -out[q] } }
+        o += TALL * k
+        i += TALL
+    }
+}
+
+/// Packs `k` rows of `n` numbers of `x`, with the same rows of `y` under them.
+@overflow(wrap)
+priv fn pack_b_pair(mut out: [f64], x: [f64], y: [f64], at: u64, step: u64, k: u64, n: u64) {
+    let o: u64 = 0
+    let j: u64 = 0
+    while j < n {
+        let have = std.num.min(n - j, BROAD)
+        pack_b(mut out[o..o + BROAD * k], x, at + j, step, k, have)
+        o += BROAD * k
+        pack_b(mut out[o..o + BROAD * k], y, at + j, step, k, have)
+        o += BROAD * k
+        j += BROAD
+    }
+}
+
+/// Packs `k` rows of U as the B of the products that follow.
+priv fn Complex.pack_u(mut f: Complex, at: u64, step: u64, k: u64, n: u64) { pack_b_pair(mut f.re.pb, f.re.u, f.im.u, at, step, k, n) }
+
+/// `U -= A B`, where `A` is the part of U at `a`.
+priv fn Complex.sub_from_u(mut f: Complex, to: u64, a: u64, step: u64, m: u64, k: u64, n: u64) {
+    pack_a_pair(mut f.re.pa, f.re.u, f.im.u, -1.0, a, step, m, k)
+    pack_a_pair(mut f.im.pa, f.im.u, f.re.u, 1.0, a, step, m, k)
+    sub_packed(mut f.re.u, to, step, f.re.pa, f.re.pb, m, 2 * k, n)
+    sub_packed(mut f.im.u, to, step, f.im.pa, f.re.pb, m, 2 * k, n)
+}
+
+/// `L -= A B`, where `A` is the part of L at `a`.
+priv fn Complex.sub_from_l(mut f: Complex, to: u64, a: u64, step: u64, m: u64, k: u64, n: u64) {
+    pack_a_pair(mut f.re.pa, f.re.l, f.im.l, -1.0, a, step, m, k)
+    pack_a_pair(mut f.im.pa, f.im.l, f.re.l, 1.0, a, step, m, k)
+    sub_packed(mut f.re.l, to, step, f.re.pa, f.re.pb, m, 2 * k, n)
+    sub_packed(mut f.im.l, to, step, f.im.pa, f.re.pb, m, 2 * k, n)
+}
+
+/// Divides columns `k0..k1` of a row below the block by U.
+@inline @overflow(wrap)
+priv fn divide_pair(mut row: [f64], mut row_im: [f64], u: [f64], u_im: [f64], u0: u64, step: u64, inv: [f64], inv_im: [f64], k0: u64, k1: u64) {
+    for k in k0..k1 {
+        let by = row[k] * inv[k] - row_im[k] * inv_im[k]
+        let by_im = row[k] * inv_im[k] + row_im[k] * inv[k]
+        row[k] = by
+        row_im[k] = by_im
+        let pivot = u[u0 + k * step..u0 + k * step + k1]
+        let pivot_im = u_im[u0 + k * step..u0 + k * step + k1]
+        for j in k + 1..k1 {
+            row[j] -= by * pivot[j] - by_im * pivot_im[j]
+            row_im[j] -= by * pivot_im[j] + by_im * pivot[j]
+        }
+    }
+}
+
+/// `row[to..] -= by * row[from..]` for two rows of U.
+@inline(always) @overflow(wrap)
+priv fn Complex.take(mut f: Complex, to: u64, from: u64, by: f64, by_im: f64, n: u64) {
+    let v = std.simd.f64x4.splat(by)
+    let w = std.simd.f64x4.splat(by_im)
+    let j: u64 = 0
+    // Four numbers at a time, then the rest.
+    while j + 4 <= n {
+        let a = std.simd.f64x4.load_slice(f.re.u, from + j)
+        let b = std.simd.f64x4.load_slice(f.im.u, from + j)
+        let x = std.simd.f64x4.fma(-v, a, std.simd.f64x4.load_slice(f.re.u, to + j))
+        let y = std.simd.f64x4.fma(-v, b, std.simd.f64x4.load_slice(f.im.u, to + j))
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(w, b, x), mut f.re.u, to + j)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(-w, a, y), mut f.im.u, to + j)
+        j += 4
+    }
+    while j < n {
+        let (a, b) = (f.re.u[from + j], f.im.u[from + j])
+        f.re.u[to + j] -= by * a - by_im * b
+        f.im.u[to + j] -= by * b + by_im * a
+        j += 1
+    }
+}
+
+/// Finds the pivots `k0..k1` of a block and eliminates those columns, but changes only those columns.
+@overflow(wrap)
+priv fn Complex.pivots(mut f: Complex, w: u64, step: u64, u0: u64, col: u64, k0: u64, k1: u64) -> bool {
+    for k in k0..k1 {
+        // Size is |re| + |im|, as in LAPACK.
+        let best = k
+        let most = -1.0f64
+        for i in k..w {
+            let size = f.re.u[u0 + i * step + k].abs() + f.im.u[u0 + i * step + k].abs()
+            if size > most {
+                most = size
+                best = i
+            }
+        }
+        if !(most > 0.0 && most.is_finite()) { return false }
+        // Swap the pivot row up.
+        f.re.swap[col + k] = best
+        if best != k {
+            for j in 0..step {
+                f.re.u.swap(u0 + k * step + j, u0 + best * step + j)
+                f.im.u.swap(u0 + k * step + j, u0 + best * step + j)
+            }
+        }
+        // Scaled by `most`, so that the squares cannot overflow.
+        let (a, b) = (f.re.u[u0 + k * step + k] / most, f.im.u[u0 + k * step + k] / most)
+        let square = (a * a + b * b) * most
+        let (inv, inv_im) = (a / square, -b / square)
+        f.re.inv[col + k] = inv
+        f.im.inv[col + k] = inv_im
+        // Subtract multiples of the pivot row from the rows below, and keep those multiples.
+        for i in k + 1..w {
+            let (x, y) = (f.re.u[u0 + i * step + k], f.im.u[u0 + i * step + k])
+            if x == 0.0 && y == 0.0 { continue }
+            let (by, by_im) = (x * inv - y * inv_im, x * inv_im + y * inv)
+            f.re.u[u0 + i * step + k] = by
+            f.im.u[u0 + i * step + k] = by_im
+            f.take(u0 + i * step + k + 1, u0 + k * step + k + 1, by, by_im, k1 - k - 1)
+        }
+    }
+    true
+}
+
+/// Solves with the unit triangle of the pivots `k0..k1` for `n` columns from `at`.
+@inline @overflow(wrap)
+priv fn Complex.upper_rows(mut f: Complex, step: u64, u0: u64, k0: u64, k1: u64, at: u64, n: u64) {
+    for i in k0 + 1..k1 {
+        for k in k0..i {
+            let (by, by_im) = (f.re.u[u0 + i * step + k], f.im.u[u0 + i * step + k])
+            f.take(u0 + i * step + at, u0 + k * step + at, by, by_im, n)
+        }
+    }
+}
+
+/// Eliminates the `w` columns of a front, on the two levels of the real `eliminate`.
+@overflow(wrap)
+priv fn Complex.eliminate(mut f: Complex, w: u64, r: u64, u0: u64, l0: u64, s0: u64, col: u64) -> bool {
+    let step = w + r
+    let from: u64 = 0
+    // One wide panel of columns after another.
+    while from < w {
+        let end = std.num.min(from + WIDE_PANEL, w)
+        let k0 = from
+        // Inside it, one narrow panel after another.
+        while k0 < end {
+            let k1 = std.num.min(k0 + PANEL, end)
+            // Eliminate the narrow panel, also in the rows below the block.
+            if !f.pivots(w, step, u0, col, k0, k1) { return false }
+            for i in 0..r {
+                let at = l0 + i * w
+                divide_pair(mut f.re.l[at..at + w], mut f.im.l[at..at + w], f.re.u, f.im.u, u0, step, f.re.inv[col..col + w], f.im.inv[col..col + w], k0, k1)
+            }
+            // Update the rest of the wide panel: U, then L.
+            if k1 < end {
+                f.upper_rows(step, u0, k0, k1, k1, end - k1)
+                f.pack_u(u0 + k0 * step + k1, step, k1 - k0, end - k1)
+                f.sub_from_u(u0 + k1 * step + k1, u0 + k1 * step + k0, step, w - k1, k1 - k0, end - k1)
+                f.sub_from_l(l0 + k1, l0 + k0, w, r, k1 - k0, end - k1)
+            }
+            k0 = k1
+        }
+        // The rows of these pivots, to the right of `end`.
+        let n = step - end
+        k0 = from
+        while k0 < end && n > 0 {
+            let k1 = std.num.min(k0 + PANEL, end)
+            f.upper_rows(step, u0, k0, k1, end, n)
+            if k1 < end {
+                f.pack_u(u0 + k0 * step + end, step, k1 - k0, n)
+                f.sub_from_u(u0 + k1 * step + end, u0 + k1 * step + k0, step, end - k1, k1 - k0, n)
+            }
+            k0 = k1
+        }
+        // Update the columns after the wide panel: U, then L.
+        if end < w {
+            f.pack_u(u0 + from * step + end, step, end - from, n)
+            f.sub_from_u(u0 + end * step + end, u0 + end * step + from, step, w - end, end - from, n)
+            f.sub_from_l(l0 + end, l0 + from, w, r, end - from, w - end)
+        }
+        from = end
+    }
+    // What is left for the parent block: subtract L times U.
+    if r == 0 { return true }
+    if w < 8 || r < 8 {
+        // For small blocks, as four real products.
+        for i in 0..r * w { f.re.pa[i] = -f.im.l[l0 + i] }
+        sub_small(mut f.re.s, s0, r, f.re.l, l0, w, f.re.u, u0 + w, step, r, w, r)
+        sub_small(mut f.re.s, s0, r, f.re.pa, 0, w, f.im.u, u0 + w, step, r, w, r)
+        sub_small(mut f.im.s, s0, r, f.re.l, l0, w, f.im.u, u0 + w, step, r, w, r)
+        sub_small(mut f.im.s, s0, r, f.im.l, l0, w, f.re.u, u0 + w, step, r, w, r)
+        return true
+    }
+    // The same for large blocks, in packed pieces.
+    let q: u64 = 0
+    while q < w {
+        let depth = std.num.min(w - q, HALF_DEPTH)
+        f.pack_u(u0 + q * step + w, step, depth, r)
+        pack_a_pair(mut f.re.pa, f.re.l, f.im.l, -1.0, l0 + q, w, r, depth)
+        pack_a_pair(mut f.im.pa, f.im.l, f.re.l, 1.0, l0 + q, w, r, depth)
+        sub_packed(mut f.re.s, s0, r, f.re.pa, f.re.pb, r, 2 * depth, r)
+        sub_packed(mut f.im.s, s0, r, f.im.pa, f.re.pb, r, 2 * depth, r)
+        q += depth
+    }
+    true
+}
+
+/// The real and imaginary part of `sum (a + i a_im) (b + i b_im)`.
+@inline
+priv fn complex_dot(a: [f64], a_im: [f64], b: [f64], b_im: [f64]) -> (f64, f64) { (dot(a, b) - dot(a_im, b_im), dot(a, b_im) + dot(a_im, b)) }
+
+/// Puts the solution of `A x = b` in the place of `b = re + i im`.
+@overflow(wrap)
+pub fn Complex.solve(mut f: Complex, p: Plan, mut re: [f64], mut im: [f64]) requires re.len() == p.n && im.len() == p.n {
+    // Put `b` in the order of elimination.
+    for k in 0..p.n {
+        f.re.x[k] = re[p.perm[k]]
+        f.im.x[k] = im[p.perm[k]]
+    }
+    // Forward with L, block by block.
+    for d in 0..p.blocks {
+        let (at, w, r) = (p.first[d], p.first[d + 1] - p.first[d], p.rows_at[d + 1] - p.rows_at[d])
+        for k in 0..w {
+            f.re.x.swap(at + k, at + f.re.swap[at + k])
+            f.im.x.swap(at + k, at + f.re.swap[at + k])
+        }
+        // Solve inside the block.
+        for i in 1..w {
+            let row = p.u_at[d] + i * (w + r)
+            let (x, y) = complex_dot(f.re.u[row..row + i], f.im.u[row..row + i], f.re.x[at..at + i], f.im.x[at..at + i])
+            f.re.x[at + i] -= x
+            f.im.x[at + i] -= y
+        }
+        // Subtract the result from the rows below the block.
+        for i in 0..r {
+            let row = p.l_at[d] + i * w
+            let (x, y) = complex_dot(f.re.l[row..row + w], f.im.l[row..row + w], f.re.x[at..at + w], f.im.x[at..at + w])
+            f.re.x[p.rows[p.rows_at[d] + i]] -= x
+            f.im.x[p.rows[p.rows_at[d] + i]] -= y
+        }
+    }
+    // Backward with U, from the last block to the first.
+    for back in 0..p.blocks {
+        let d = p.blocks - 1 - back
+        let (at, w, r) = (p.first[d], p.first[d + 1] - p.first[d], p.rows_at[d + 1] - p.rows_at[d])
+        // Collect the later unknowns that this block needs.
+        for i in 0..r {
+            f.re.y[i] = f.re.x[p.rows[p.rows_at[d] + i]]
+            f.im.y[i] = f.im.x[p.rows[p.rows_at[d] + i]]
+        }
+        // Solve inside the block, last row first.
+        for up in 0..w {
+            let k = w - 1 - up
+            let row = p.u_at[d] + k * (w + r)
+            let (x, y) = complex_dot(f.re.u[row + w..row + w + r], f.im.u[row + w..row + w + r], f.re.y[0..r], f.im.y[0..r])
+            let (v, z) = complex_dot(f.re.u[row + k + 1..row + w], f.im.u[row + k + 1..row + w], f.re.x[at + k + 1..at + w], f.im.x[at + k + 1..at + w])
+            let (a, b) = (f.re.x[at + k] - x - v, f.im.x[at + k] - y - z)
+            f.re.x[at + k] = a * f.re.inv[at + k] - b * f.im.inv[at + k]
+            f.im.x[at + k] = a * f.im.inv[at + k] + b * f.re.inv[at + k]
+        }
+    }
+    // Back to the original order.
+    for k in 0..p.n {
+        re[p.perm[k]] = f.re.x[k]
+        im[p.perm[k]] = f.im.x[k]
+    }
+}

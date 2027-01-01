@@ -1,0 +1,260 @@
+/// An order of elimination that keeps the factors sparse: approximate minimum degree.
+/// The next column to go is one with few neighbours, because that adds few new numbers to L and U.
+///
+/// P. R. Amestoy, T. A. Davis and I. S. Duff, SIAM Journal on Matrix Analysis and Applications 17 (1996), 886.
+/// Eliminating a column joins all its neighbours. Rather than store those joins, each eliminated column
+/// becomes a "clique": a list of the columns it joined.
+namespace lu
+
+/// Columns that are not eliminated yet, in lists by their degree.
+priv struct Queue { head: Vec<u64>, next: Vec<u64>, prev: Vec<u64>, lowest: u64 }
+
+priv fn Queue.add(mut q: Queue, i: u64, degree: u64) {
+    let first = q.head[degree]
+    q.next[i] = first
+    q.prev[i] = NONE
+    if first != NONE { q.prev[first] = i }
+    q.head[degree] = i
+    q.lowest = std.num.min(q.lowest, degree)
+}
+
+priv fn Queue.remove(mut q: Queue, i: u64, degree: u64) {
+    let (a, b) = (q.prev[i], q.next[i])
+    if a != NONE { q.next[a] = b } else { q.head[degree] = b }
+    if b != NONE { q.prev[b] = a }
+}
+
+/// Neighbours of each column in the graph of `A + A'`, without the column itself and without repeats.
+priv fn neighbours(n: u64, starts: [u64], rows: [u64]) -> Vec<Vec<u64>> {
+    let all = Vec.with_capacity<Vec<u64>>(n)
+    for _ in 0..n { all.push(Vec.new<u64>()) }
+    // Each entry makes its row and its column neighbours.
+    for j in 0..n {
+        for k in starts[j]..starts[j + 1] {
+            let i = rows[k]
+            if i == j { continue }
+            all[i].push(j)
+            all[j].push(i)
+        }
+    }
+    // Sort the lists, and remove repeats.
+    for i in 0..n {
+        all[i].sort()
+        let kept: u64 = 0
+        for k in 0..all[i].len() {
+            let x = all[i][k]
+            if kept == 0 || all[i][kept - 1] != x {
+                all[i][kept] = x
+                kept += 1
+            }
+        }
+        all[i].truncate(kept)
+    }
+    all
+}
+
+/// `order[k]` is the column to eliminate `k`-th. The matrix is given as for `plan`.
+pub fn minimum_degree(n: u64, starts: [u64], rows: [u64]) -> Vec<u64> requires starts.len() == n + 1 {
+    eliminate_smallest(neighbours(n, starts, rows), Vec.filled(n, 1u64))
+}
+
+/// Minimum degree on a graph where `i` stands for `size[i]` equal columns.
+priv fn eliminate_smallest(move near: Vec<Vec<u64>>, move size: Vec<u64>) -> Vec<u64> {
+    // For a column: `near` and `cliques` are the columns and the cliques it touches.
+    // For a clique: `near` lists its columns.
+    let n = near.len()
+    let all: u64 = 0
+    for s in size { all += s }
+    let cliques = Vec.with_capacity<Vec<u64>>(n)
+    for _ in 0..n { cliques.push(Vec.new<u64>()) }
+    // `size[i]` becomes 0 once `i` is eliminated or joined to another.
+    let degree = Vec.filled(n, 0u64)
+    // Columns of a clique that are still there; 0 for a clique that is part of another.
+    let weight = Vec.filled(n, 0u64)
+    // The columns joined to `i`, as a list that starts at `i`.
+    let after = Vec.filled(n, NONE)
+    let last = Vec.filled(n, 0u64)
+    let in_pivot = Vec.filled(n, NONE)
+    let outside = Vec.filled(n, 0u64)
+    let stamp = Vec.filled(n, NONE)
+    let compare = Vec.filled(n, NONE)
+    let compared: u64 = 0
+    let hash_head = Vec.filled(n, NONE)
+    let hash_next = Vec.filled(n, NONE)
+    let hash = Vec.filled(n, 0u64)
+    let q = Queue { head: Vec.filled(all + 1, NONE), next: Vec.filled(n, NONE), prev: Vec.filled(n, NONE), lowest: all }
+    let done: u64 = 0
+    let pivots = Vec.with_capacity<u64>(n)
+    // Columns with very many neighbours go last, and are left out of the search.
+    let many = std.num.max(16u64, (10.0 * n.to_f64().sqrt()).to_u64())
+    let full = Vec.new<u64>()
+    // The degree of a column: how many neighbours it has.
+    for i in 0..n {
+        last[i] = i
+        for x in near[i] { degree[i] += size[x] }
+    }
+    // Set aside those with very many.
+    for i in 0..n {
+        if near[i].len() > many {
+            done += size[i]
+            size[i] = 0
+            full.push(i)
+        }
+    }
+    // All others wait in the queue.
+    for i in 0..n { if size[i] > 0 { q.add(i, degree[i]) } }
+
+    // Eliminate the column with the lowest degree, until none is left.
+    while done < all {
+        while q.head[q.lowest] == NONE { q.lowest += 1 }
+        let p = q.head[q.lowest]
+        q.remove(p, degree[p])
+        pivots.push(p)
+        done += size[p]
+
+        // The columns that `p` joins: its own neighbours and those of its cliques, which it replaces.
+        let mine = Vec.new<u64>()
+        in_pivot[p] = p
+        for x in near[p] {
+            if size[x] > 0 && in_pivot[x] != p {
+                in_pivot[x] = p
+                mine.push(x)
+            }
+        }
+        for c in cliques[p] {
+            if weight[c] == 0 { continue }
+            for x in near[c] {
+                if size[x] > 0 && in_pivot[x] != p {
+                    in_pivot[x] = p
+                    mine.push(x)
+                }
+            }
+            weight[c] = 0
+            near[c] = Vec.new<u64>()
+        }
+        // `p` is done. Its neighbours leave the queue, as their degrees change.
+        size[p] = 0
+        let total: u64 = 0
+        for x in mine {
+            total += size[x]
+            q.remove(x, degree[x])
+        }
+
+        // For every clique next to those columns: how much of it lies outside of `mine`.
+        for x in mine {
+            for c in cliques[x] {
+                if weight[c] == 0 { continue }
+                if stamp[c] != p {
+                    stamp[c] = p
+                    outside[c] = weight[c]
+                }
+                outside[c] -= size[x]
+            }
+        }
+
+        // Update the lists and the degree of each of those columns.
+        for x in mine {
+            let mark: u64 = p
+            let sum: u64 = 0
+            let kept: u64 = 0
+            // Its cliques: drop those that are used up, and add `p`.
+            for k in 0..cliques[x].len() {
+                let c = cliques[x][k]
+                // A clique that lies inside of `mine` adds nothing.
+                if weight[c] == 0 || outside[c] == 0 { continue }
+                cliques[x][kept] = c
+                kept += 1
+                sum += outside[c]
+                mark = mark + c
+            }
+            cliques[x].truncate(kept)
+            cliques[x].push(p)
+            // Its neighbours: drop those that are gone or now in the clique of `p`.
+            kept = 0
+            for k in 0..near[x].len() {
+                let y = near[x][k]
+                if size[y] == 0 || in_pivot[y] == p { continue }
+                near[x][kept] = y
+                kept += 1
+                sum += size[y]
+                mark = mark + y
+            }
+            near[x].truncate(kept)
+            // A hash to find equal columns, and the new degree.
+            hash[x] = mark % n
+            let others = total - size[x]
+            degree[x] = std.num.min(std.num.min(sum, degree[x]) + others, all - done - size[x])
+        }
+
+        // Columns with the same neighbours are eliminated together from now on.
+        for x in mine {
+            if size[x] == 0 { continue }
+            if cliques[x].len() == 1 && near[x].len() == 0 {
+                // Nothing but `p` holds this column: eliminate it right after `p`.
+                done += size[x]
+                size[x] = 0
+                after[last[p]] = x
+                last[p] = last[x]
+                continue
+            }
+            // Look for an equal column among those with the same hash.
+            let y = hash_head[hash[x]]
+            let found = false
+            compared += 1
+            let ready = false
+            while y != NONE {
+                if cliques[y].len() == cliques[x].len() && near[y].len() == near[x].len() {
+                    if !ready {
+                        for c in cliques[x] { compare[c] = compared }
+                        for z in near[x] { compare[z] = compared }
+                        ready = true
+                    }
+                    let same = true
+                    for c in cliques[y] { if compare[c] != compared { same = false } }
+                    if same { for z in near[y] { if compare[z] != compared { same = false } } }
+                    if same {
+                        found = true
+                        break
+                    }
+                }
+                y = hash_next[y]
+            }
+            // Join it to the equal column, or keep it to compare the next ones with.
+            if found {
+                size[y] += size[x]
+                degree[y] -= std.num.min(size[x], degree[y])
+                size[x] = 0
+                after[last[y]] = x
+                last[y] = last[x]
+            } else {
+                hash_next[x] = hash_head[hash[x]]
+                hash_head[hash[x]] = x
+            }
+        }
+        // The columns that are left go back into the queue, and form the clique of `p`.
+        let kept = Vec.new<u64>()
+        let left: u64 = 0
+        for x in mine {
+            hash_head[hash[x]] = NONE
+            if size[x] == 0 { continue }
+            kept.push(x)
+            left += size[x]
+            degree[x] = std.num.min(degree[x], all - done - size[x])
+            q.add(x, degree[x])
+        }
+        near[p] = kept
+        weight[p] = left
+    }
+
+    // The order: each pivot, then the columns that were joined to it.
+    let order = Vec.with_capacity<u64>(n)
+    for p in pivots {
+        let x = p
+        while x != NONE {
+            order.push(x)
+            x = after[x]
+        }
+    }
+    for x in full { order.push(x) }
+    order
+}

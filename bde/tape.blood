@@ -1,0 +1,591 @@
+/// Going back through a solve: how a single number, such as a misfit, depends on the first state and on the parameters.
+///
+/// The number depends on the saved states, and the user says how: a weight for each of them. While the solver steps
+/// forward, a `Tape` notes what each step did. `Tape.back` then goes through the notes from the last to the first,
+/// and asks at each: what does a change before this step do to the number? That costs about the same for one parameter
+/// and for a thousand. The result is the exact derivative of the numbers that the solver returned; the step sizes
+/// count as given. D. Beigel, M. S. Mommer, L. Wirsching and H. G. Bock, Numerische Mathematik 126 (2014), 383;
+/// A. Sandu, Advances in Automatic Differentiation (2008), 1.
+namespace bde
+
+@derive(Copy, Eq)
+priv enum What {
+    /// The solve starts from a state, at first or after an event or a stop.
+    Start
+    /// In a DAE, before a start or at the end: the states without a rate were found from the constraints.
+    Settle
+    Step
+    /// An event, by its number, or the answer to a stop, counted from 0.
+    Event(u64)
+    Stop(u64)
+}
+
+/// `t` is the end of a step, `h` its size with its sign, and `k` its order, or for Rosenbrock methods the number of its first `Curves`. `at` counts what the tape stores for notes
+/// of this kind.
+@derive(Copy)
+priv struct Note { what: What, t: f64, h: f64 = 0.0, k: u64 = 0, at: u64 = 0 }
+
+/// Which kind of method made the steps, and its coefficients. Those that this kind does not have are empty; the names are those of
+/// `Dirk` and `Rosenbrock`. For states inside a step, `first` and `last` are the slopes that belong to its two ends.
+@derive(Copy)
+priv enum Kind { Bdf, Dirk, Radau, Rosenbrock }
+priv struct Table { kind: Kind, stages: u64, gamma: f64, a: Vec<f64>, middle: Vec<f64>, at: Vec<f64> = [], first: u64 = 0, last: u64 = 0, b: Vec<f64> = [], c: Vec<f64> = [], d: Vec<f64> = [], dense: Vec<f64> = [] }
+
+/// Even with new factors, a linear system of the way back takes about so many rounds of correction.
+priv const USUAL: u64 = 3
+
+/// Not the number of any note or Jacobian.
+priv const NOTHING: u64 = std.u64.MAX
+
+pub struct Tape {
+    /// A recorded solve can take one column along behind its state, so that its steps suit the derivatives too: that in the direction with these numbers, one for
+    /// each parameter. The column starts as dy0/dp in this direction; see `along.blood`. Without a column the steps suit only the state.
+    along: Vec<f64>
+    /// Nothing is noted if this is false.
+    on: bool
+    /// The most numbers it may hold, or 0. A solve that needs more ends with `TapeFull`.
+    limit: u64
+    full: bool
+    n: u64
+    m: u64
+    table: Table
+    /// The diagonal of the mass matrix.
+    mass: Vec<f64>
+    notes: Vec<Note>
+    /// The way back needs J and df/dp at each start, and for each step at its end or at each of its stages. So many points there are.
+    slopes: u64
+    /// Either the way back computes them again, from the time and the state of each point, and what the model remembered there: `which` counts
+    /// blocks of `memory`, with `size` numbers each.
+    again: bool
+    when: Vec<f64>
+    points: Vec<f64>
+    which: Vec<u64>
+    memory: Vec<f64>
+    size: u64
+    /// Or they are stored. That takes far more room, but works for a model that does not say what it remembers.
+    jac: Vec<f64>
+    by_p: Vec<f64>
+    /// For Rosenbrock methods: second derivatives at each stage, or what is needed to compute them.
+    curves: Curves
+    /// For each event or stop: the state before it, its rate before it, and that after it. And the derivatives of the event function by
+    /// the time, the states and the parameters, or those of the time of the stop by the parameters.
+    around: Vec<f64>
+    moves: Vec<f64>
+    instants: u64
+    stops: u64
+    /// For each saved state, the note that it belongs to. One more than there are: after all of them.
+    place: Vec<u64>
+    /// If that state was moved onto the constraints by itself: which J belongs to it.
+    bound: Vec<u64>
+    end: f64
+    /// The tolerance of the solve.
+    rtol: f64
+}
+
+pub fn Tape.new(on: bool) -> Tape {
+    Tape { along: [], on, limit: 0, full: false, n: 0, m: 0, table: Table { kind: .Bdf, stages: 1, gamma: 0.0, a: [], middle: [] }, mass: [], notes: [], slopes: 0, again: true, when: [], points: [], which: [], memory: [], size: 0, jac: [], by_p: [], curves: Curves.none(), around: [], moves: [], instants: 0, stops: 0, place: [], bound: [], end: 0.0, rtol: 0.0 }
+}
+
+/// How many numbers it holds.
+pub fn Tape.numbers(k: Tape) -> u64 { k.when.len() + k.points.len() + k.which.len() + k.memory.len() + k.jac.len() + k.by_p.len() + k.curves.by_y.len() + k.curves.by_p.len() + k.curves.k.len() + k.around.len() + k.moves.len() }
+
+// Forward: notes.
+
+/// Forgets the solve before. The new one starts at `t`.
+fn Tape.clear<P: Problem>(mut k: Tape, p: P, l: Linear, t: f64, rtol: f64) {
+    if !k.on { return }
+    let (again, limit) = (k.again, k.limit)
+    let along = std.mem.take(mut k.along)
+    k = Tape.new(true)
+    k.limit = limit
+    k.along = move along
+    k.rtol = rtol
+    // A model in Blood without events and stops has no occasion to change.
+    let still = !Problem.outside<P>() && p.events() == 0 && !p.next_stop(t).is_finite()
+    k.again = again && (still || p.memory_size().is_some())
+    k.size = p.memory_size() ?? 0
+    k.n = p.size()
+    k.m = p.parameters()
+    k.mass = l.diagonal_mass() ?? []
+}
+
+/// The solve starts from here. `slopes` says whether steps follow.
+fn Tape.start<P: Problem>(mut k: Tape, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut l: Linear, t: f64, y: [f64], slopes: bool) -> bool {
+    if !k.on { return true }
+    if slopes && l.singular { k.notes.push(Note { what: .Settle, t, at: k.slopes }) }
+    k.notes.push(Note { what: .Start, t, at: k.slopes })
+    !slopes || k.keep_slopes(mut p, ask, mut l, t, y)
+}
+
+/// `y` was moved onto the constraints, at the end of a DAE or before an event.
+fn Tape.settled<P: Problem>(mut k: Tape, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut l: Linear, t: f64, y: [f64]) -> bool {
+    if !k.on { return true }
+    k.notes.push(Note { what: .Settle, t, at: k.slopes })
+    k.keep_slopes(mut p, ask, mut l, t, y)
+}
+
+/// A step ended at `t`. What it leaves, such as `J`, comes next.
+fn Tape.note_step(mut k: Tape, t: f64, h: f64, order: u64) { k.notes.push(Note { what: .Step, t, h, k: order, at: k.slopes }) }
+
+/// A step of BDF ended at `t` in the state `y`.
+fn Tape.step<P: Problem>(mut k: Tape, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut l: Linear, t: f64, h: f64, order: u64, y: [f64]) -> bool {
+    k.note_step(t, h, order)
+    k.keep_slopes(mut p, ask, mut l, t, y)
+}
+
+/// The step from `t` was thrown away, because the model switched its equations at its start.
+fn Tape.drop_step(mut k: Tape) {
+    if k.notes.len() == 0 || k.notes[k.notes.len() - 1].what != .Step { return }
+    let _ = k.notes.pop() ?? Note { what: .Start, t: 0.0 }
+}
+
+/// The way back needs J and df/dp here. False if the model does not give both, or if there is no room for them.
+fn Tape.keep_slopes<P: Problem>(mut k: Tape, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut l: Linear, t: f64, all: [f64]) -> bool {
+    // Without the column, if there is one.
+    let y = all[0..k.n]
+    k.full = k.limit > 0 && k.numbers() > k.limit
+    if k.full { return false }
+    if k.again { k.note_point(mut p, ask, t, y) }
+    k.slopes += 1
+    // If they are computed later, the first point tells whether that will work.
+    if k.again && k.slopes > 1 { return true }
+    l.jacobians += 1
+    let (jac, by_p) = (Vec.filled(l.jac.len(), 0.0f64), Vec.filled(p.parameter_pattern().rows.len(), 0.0f64))
+    if !jacobian(mut p, ask, t, y, mut jac) || !by_parameters(mut p, ask, t, y, mut by_p) { return false }
+    if !k.again {
+        // As one block each: number by number, this took longer than computing them.
+        k.jac.append_copy(jac)
+        k.by_p.append_copy(by_p)
+    }
+    true
+}
+
+/// Stores the state itself and not how to find it again, so that J will be the same to the last bit.
+priv fn Tape.note_point<P: Problem>(mut k: Tape, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64]) {
+    k.when.push(t)
+    for i in 0..k.n { k.points.push(y[i]) }
+    if k.size == 0 { return }
+    // Mostly the model has not changed since the last point.
+    let now = Vec.filled(k.size, 0.0f64)
+    memory(mut p, ask, y, mut now)
+    let last = k.memory.len() / k.size
+    let same = last > 0
+    if same { for i in 0..k.size { same = same && now[i] == k.memory[(last - 1) * k.size + i] } }
+    if !same {
+        k.memory.append_copy(now)
+        last += 1
+    }
+    k.which.push(last - 1)
+}
+
+/// Before the answer to event `i`. If its function crosses zero with less than the slope `least`, its time has no derivative
+/// that can be trusted, and the gradient becomes NaN.
+fn Tape.before_event<P: Problem>(mut k: Tape, mut r: Speeds, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, i: u64, t: f64, least: f64, y: [f64]) {
+    if !k.on { return }
+    k.notes.push(Note { what: .Event(i), t, at: k.instants })
+    let f = Speeds.at(mut r, mut p, ask, t, y)
+    let g = Vec.filled(1 + k.n + k.m, 0.0f64)
+    event_slope(mut p, ask, i, t, y, mut g)
+    // How fast the event function changes along the solution takes the place of its derivative by the time.
+    for j in 0..k.n { g[0] += g[1 + j] * f[j] }
+    if !(g[0].abs() > least) { g[0] = std.f64.NAN }
+    for v in y { k.around.push(v) }
+    for v in f { k.around.push(v) }
+    for v in g { k.moves.push(v) }
+}
+
+/// Before the next answer to a stop. Returns whether its time moves with a parameter.
+fn Tape.before_stop<P: Problem>(mut k: Tape, mut r: Speeds, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64]) -> bool {
+    if !k.on { return false }
+    k.notes.push(Note { what: .Stop(k.stops), t, at: k.instants })
+    k.stops += 1
+    let f = Speeds.at(mut r, mut p, ask, t, y)
+    let slope = Vec.filled(k.m, 0.0f64)
+    stop_slope(mut p, ask, t, y, mut slope)
+    for v in y { k.around.push(v) }
+    for v in f { k.around.push(v) }
+    // As long as for an event, so that every instant has its place.
+    for _ in 0..1 + k.n { k.moves.push(0.0) }
+    let moves = false
+    for v in slope {
+        k.moves.push(v)
+        moves = moves || v != 0.0
+    }
+    moves
+}
+
+/// After the answer: the rate with the equations that hold now.
+fn Tape.after<P: Problem>(mut k: Tape, mut r: Speeds, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64]) {
+    if !k.on { return }
+    let f = Speeds.at(mut r, mut p, ask, t, y)
+    for v in f { k.around.push(v) }
+    k.instants += 1
+}
+
+/// The derivatives by the times of the stops at `t` are not known: NaN. False if an event was there too, whose time depends on the
+/// states, so that all derivatives are lost.
+fn Tape.lose_time(mut k: Tape, t: f64) -> bool {
+    if !k.on { return false }
+    let i = k.notes.len()
+    while i > 0 && k.notes[i - 1].t == t {
+        i -= 1
+        let s = k.notes[i]
+        match s.what {
+            .Step => { return true }
+            .Event(_) => { return false }
+            .Stop(_) => {
+                let row = (1 + k.n + k.m) * s.at
+                for j in row + 1 + k.n..row + 1 + k.n + k.m { if k.moves[j] != 0.0 { k.moves[j] = std.f64.NAN } }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The next saved state belongs to the last note.
+fn Tape.saved(mut k: Tape) {
+    if !k.on { return }
+    k.place.push(k.notes.len() - 1)
+    k.bound.push(NOTHING)
+}
+
+/// The next saved state lies inside the last step. After that step can come a note about an event in it.
+fn Tape.saved_inside(mut k: Tape) {
+    k.saved()
+    if k.on && k.notes[k.notes.len() - 1].what == .Settle { k.place[k.place.len() - 1] -= 1 }
+}
+
+/// That state was moved onto the constraints, to `y`.
+fn Tape.bind<P: Problem>(mut k: Tape, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut l: Linear, t: f64, y: [f64]) -> bool {
+    if !k.on { return true }
+    k.bound[k.bound.len() - 1] = k.slopes
+    k.keep_slopes(mut p, ask, mut l, t, y)
+}
+
+/// Saved state `i` is now the one after all events at its time: that from which the solve starts again, or its end.
+fn Tape.moved(mut k: Tape, i: u64) {
+    if !k.on { return }
+    let last = k.notes.len() - 1
+    k.place[i] = if k.notes[last].what == .Start { last } else { last + 1 }
+    k.bound[i] = NOTHING
+}
+
+// Backward.
+
+/// What the way back works with. All are derivatives of the number. `state` is by the state just after the note at hand, and `x` the solution
+/// of a linear system. For BDF, `after` and `before` are by the differences after a step and before it. For the other methods, `after`
+/// has the parts of a step, each as long as a state: first by what each stage found, then by the state at the end, then by that at the start.
+priv struct Back { state: Vec<f64>, after: Vec<f64>, before: Vec<f64>, x: Vec<f64>, side: Vec<f64>, r: Vec<f64>, have: bool, c: f64, mass: Vec<f64>
+    /// The rounds of correction beyond `USUAL` in each solution since the last factors, and how many of them take as long as new factors.
+    more: f64
+    worth: f64
+}
+
+/// J and df/dp at the few points that one step of the way back needs: `at` says which.
+priv struct Slopes { at: Vec<u64>, count: u64, nz: u64, nzp: u64, jac: Vec<f64>, by_p: Vec<f64>, remembers: u64 }
+
+priv fn Slopes.new(most: u64, nz: u64, nzp: u64) -> Slopes { Slopes { at: Vec.filled(most, 0u64), count: 0, nz, nzp, jac: Vec.filled(most * nz, 0.0f64), by_p: Vec.filled(most * nzp, 0.0f64), remembers: NOTHING } }
+
+priv fn Slopes.place(q: Slopes, at: u64) -> u64 {
+    let i: u64 = 0
+    while q.at[i] != at { i += 1 }
+    i
+}
+
+/// Where J of a point begins and ends in `jac`, and where its df/dp begins in `by_p`.
+fn Slopes.first_j(q: Slopes, at: u64) -> u64 { q.place(at) * q.nz }
+fn Slopes.last_j(q: Slopes, at: u64) -> u64 { (q.place(at) + 1) * q.nz }
+fn Slopes.first_p(q: Slopes, at: u64) -> u64 { q.place(at) * q.nzp }
+
+/// Gets J and df/dp at one more point: from the tape, or from the model as it was then.
+priv fn Tape.fetch<P: Problem>(k: Tape, mut q: Slopes, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, at: u64) -> bool {
+    let i = q.count
+    q.at[i] = at
+    q.count += 1
+    let (j, jp) = (i * q.nz, i * q.nzp)
+    if !k.again {
+        copy(mut q.jac[j..j + q.nz], k.jac[at * q.nz..(at + 1) * q.nz])
+        copy(mut q.by_p[jp..jp + q.nzp], k.by_p[at * q.nzp..(at + 1) * q.nzp])
+        return true
+    }
+    if k.size > 0 && k.which[at] != q.remembers {
+        q.remembers = k.which[at]
+        recall(mut p, ask, k.memory[q.remembers * k.size..(q.remembers + 1) * k.size])
+    }
+    let y = k.points[at * k.n..(at + 1) * k.n]
+    jacobian(mut p, ask, k.when[at], y, mut q.jac[j..j + q.nz]) && by_parameters(mut p, ask, k.when[at], y, mut q.by_p[jp..jp + q.nzp])
+}
+
+/// How many points belong to a step, from `Note.at` on.
+priv fn Tape.points_of_step(k: Tape) -> u64 { if k.table.kind is .Dirk { k.table.stages - 1 } else { k.table.stages } }
+
+/// A good `exact` for `back`. What the corrections leave adds up over the steps, so it has to be far smaller than the error that the steps make
+/// anyway. Measured on seven models with BDF, Kvaerno5 and Radau5 at tolerances from 1e-4 to 1e-9: with a hundredth of the tolerance, the error of the
+/// gradient has the same two digits as with 1e-10. With 1e-7 at a tolerance of 1e-9, it grew up to 130 times.
+pub fn Tape.exact(k: Tape) -> f64 { (0.01 * k.rtol).max(1e-10).min(1e-6) }
+
+/// Puts in `first` the derivatives by the first state, and in `gradient` those by the parameters, where the first state
+/// counts as given. `weights` has the derivatives by the saved states, one state after another. The model has to be the one that was
+/// solved, and `w` was made for it. False if there are no usable factors.
+pub fn Tape.back<P: Problem>(k: Tape, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut w: Stiff, times: [f64], weights: [f64], exact: f64, mut first: [f64], mut gradient: [f64]) -> bool requires weights.len() == k.place.len() * k.n && first.len() == k.n && gradient.len() == k.m {
+    // Leave the model as it is now.
+    let now = Vec.filled(if k.again { k.size } else { 0 }, 0.0f64)
+    if now.len() > 0 { memory(mut p, ask, first, mut now) }
+    let good = k.go_back(mut p, ask, mut w, times, weights, exact, mut first, mut gradient)
+    if now.len() > 0 { recall(mut p, ask, now) }
+    good
+}
+
+priv fn Tape.go_back<P: Problem>(k: Tape, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut w: Stiff, times: [f64], weights: [f64], exact: f64, mut first: [f64], mut gradient: [f64]) -> bool {
+    let n = k.n
+    let z = Vec.filled(n, 0.0f64)
+    let b = Back { state: z.clone(), after: Vec.filled((std.num.max(MOST, k.table.stages) + 2) * n, 0.0f64), before: Vec.filled((MOST + 2) * n, 0.0f64), x: z.clone(), side: z.clone(), r: move z, have: false, c: 0.0, mass: k.mass.clone(), more: 0.0, worth: rounds_for_factors(w.linear) }
+    let pattern = p.parameter_pattern()
+    let q = Slopes.new(k.table.stages + 2, w.linear.model.rows.len(), pattern.rows.len())
+    let curves = Curves { y: k.curves.y.clone(), p: k.curves.p.clone(), by_y: [], by_p: [], count: 0, k: [], along: Along.none() }
+    std.slice.fill(mut gradient, 0.0)
+    // Saved states after the last note.
+    let saved = k.place.len()
+    k.add_saved(k.notes.len(), weights, mut saved, mut b.state)
+    // The time that `state` belongs to.
+    let t = k.end
+    for up in 0..k.notes.len() {
+        let i = k.notes.len() - 1 - up
+        let note = k.notes[i]
+        match note.what {
+            .Start => {
+                k.add_saved(i, weights, mut saved, mut b.state)
+                t = note.t
+            }
+            .Settle => {
+                // A saved state at an event inside a step.
+                k.add_saved(i, weights, mut saved, mut b.state)
+                q.count = 0
+                if !k.fetch(mut q, mut p, ask, note.at) || !k.back_settle(mut b, mut w.linear, ask, q, note.at, pattern, mut gradient) { return false }
+                t = note.t
+            }
+            .Event(_) => {
+                k.back_through(mut p, ask, note, mut b.state, mut gradient)
+                t = note.t
+            }
+            .Stop(_) => {
+                k.back_through(mut p, ask, note, mut b.state, mut gradient)
+                t = note.t
+            }
+            .Step => {
+                // The states inside the step that were used: where the solve went on, and saved ones.
+                k.spread(mut b, note, t)
+                while saved > 0 && k.place[saved - 1] == i {
+                    saved -= 1
+                    copy(mut b.state, weights[saved * n..(saved + 1) * n])
+                    let bound = k.bound[saved]
+                    q.count = 0
+                    if bound != NOTHING && !(k.fetch(mut q, mut p, ask, bound) && k.back_settle(mut b, mut w.linear, ask, q, bound, pattern, mut gradient)) { return false }
+                    k.spread(mut b, note, times[saved])
+                }
+                // Back through the step, to the note before it.
+                let old = k.notes[i - 1]
+                q.count = 0
+                for j in 0..k.points_of_step() { if !k.fetch(mut q, mut p, ask, note.at + j) { return false } }
+                if old.what == .Start && k.table.kind is .Bdf | .Dirk && !k.fetch(mut q, mut p, ask, old.at) { return false }
+                if k.table.kind is .Rosenbrock && !Tape.fetch_curves(k, mut curves, mut p, ask, note) { return false }
+                let good = match k.table.kind {
+                    .Bdf => k.back_bdf(mut b, mut w.linear, ask, q, note, old, pattern, exact, mut gradient)
+                    .Dirk => Tape.back_dirk(k, mut b, mut w.linear, ask, q, note, old, pattern, exact, mut gradient)
+                    .Radau => Tape.back_radau(k, mut b, mut w.linear, ask, q, note, pattern, exact, mut gradient)
+                    .Rosenbrock => Tape.back_rosenbrock(k, mut b, mut w.linear, ask, q, curves, note, pattern, exact, mut gradient)
+                }
+                if !good { return false }
+                t = old.t
+            }
+        }
+    }
+    copy(mut first, b.state)
+    true
+}
+
+/// Adds the weights of the states that were saved at note `q`. `saved` counts down the states that are left.
+priv fn Tape.add_saved(k: Tape, q: u64, weights: [f64], mut saved: u64, mut state: [f64]) {
+    while saved > 0 && k.place[saved - 1] == q {
+        saved -= 1
+        for i in 0..k.n { state[i] += weights[saved * k.n + i] }
+    }
+}
+
+/// `state`, at the time `t` in this step, was made from what the step found: gives each part its share. Clears `state`.
+fn Tape.spread(k: Tape, mut b: Back, s: Note, t: f64) {
+    match k.table.kind {
+        .Bdf => b.spread_bdf(s, t, k.n)
+        .Dirk => Tape.spread_dirk(k, mut b, s, t)
+        .Radau => spread_radau(mut b, s, t)
+        .Rosenbrock => Tape.spread_rosenbrock(k, mut b, s, t)
+    }
+    std.slice.fill(mut b.state, 0.0)
+}
+
+/// For BDF a state is a sum of the differences after the step.
+fn Back.spread_bdf(mut b: Back, s: Note, t: f64, n: u64) {
+    // As in `look_back`.
+    let x = if t == s.t { 0.0 } else { (t - s.t) / s.h }
+    let c = 1.0f64
+    for j in 0..=s.k {
+        if j > 0 { c *= (x + (j - 1).to_f64()) / j.to_f64() }
+        if c != 0.0 { for i in 0..n { b.after[j * n + i] += c * b.state[i] } }
+    }
+}
+
+fn Tape.back_bdf(k: Tape, mut b: Back, mut l: Linear, ask: (move Ask, f64, [f64], mut [f64]) -> bool, q: Slopes, s: Note, old: Note, pattern: Pattern, exact: f64, mut gradient: [f64]) -> bool {
+    if !k.back_differences(mut b, mut l, ask, q, s, pattern, exact, mut gradient) { return false }
+    // Hand over to the note before.
+    if old.what == .Start {
+        // The differences before the first step are the state and `h y'`.
+        copy(mut b.state, b.before[0..k.n])
+        k.back_slope(mut b.state, l.model, q, old, s.h, b.before[k.n..2 * k.n], pattern, mut gradient)
+        std.slice.fill(mut b.after, 0.0)
+    } else {
+        b.rescale_back(s.k, s.h / old.h, k.n)
+    }
+    true
+}
+
+/// From the differences after a step, in `after`, to those before it, in `before`.
+@overflow(wrap)
+fn Tape.back_differences(k: Tape, mut b: Back, mut l: Linear, ask: (move Ask, f64, [f64], mut [f64]) -> bool, q: Slopes, s: Note, pattern: Pattern, exact: f64, mut gradient: [f64]) -> bool {
+    let n = k.n
+    // Difference `j` after the step is the new state minus the first `j` differences before it.
+    std.slice.fill(mut b.side, 0.0)
+    for up in 0..s.k + 2 {
+        let j = s.k + 1 - up
+        if j <= s.k { for i in 0..n { b.before[j * n + i] = -b.side[i] } }
+        for i in 0..n { b.side[i] += b.after[j * n + i] }
+    }
+    // The new state solves `M (psi + y - guess) / c = f(y)`. So `x` solves the transposed system.
+    let c = s.h / alpha(s.k)
+    if !b.solve(mut l, ask, q.jac[q.first_j(s.at)..q.last_j(s.at)], c, exact) { return false }
+    // `guess` is the sum of the differences, and `psi` a sum with other weights.
+    for j in 0..=s.k {
+        let by = (1.0 - HARMONIC[j] / alpha(s.k)) / c
+        for i in 0..n { b.before[j * n + i] = std.f64.fma(by * b.mass[i], b.x[i], b.before[j * n + i]) }
+    }
+    times_by_p(pattern, q.by_p[q.first_p(s.at)..], 1.0, b.x, mut gradient)
+    true
+}
+
+/// `gradient += by (df/dp)' x`.
+priv fn times_by_p(pattern: Pattern, by_p: [f64], by: f64, x: [f64], mut gradient: [f64]) { times_jac(pattern, by_p, by, x, mut gradient) }
+
+/// `out += by J' x`.
+priv fn times_jac(model: Pattern, jac: [f64], by: f64, x: [f64], mut out: [f64]) {
+    for j in 0..out.len() {
+        let (from, to) = (model.starts[j], model.starts[j + 1])
+        out[j] += by * column_times(model.rows[from..to], jac[from..to], x)
+    }
+}
+
+/// Solves `(M / c - J)' x = side`. The factors of a later step help: each round corrects what they leave, until the last correction is
+/// smaller than `exact` times the solution. New factors only if that is slow, or if more rounds than usual have cost as much by now.
+fn Back.solve(mut b: Back, mut l: Linear, ask: (move Ask, f64, [f64], mut [f64]) -> bool, jac: [f64], c: f64, exact: f64) -> bool {
+    copy(mut l.jac, jac)
+    let n = l.n
+    for try in 0u64..2 {
+        if !b.have || try == 1 || (c / b.c - 1.0).abs() > DRIFT {
+            if !l.factor(ask, 1.0 / c) { return false }
+            b.have = true
+            b.more = 0.0
+            b.c = c
+        }
+        let relax = relaxation(c, b.c)
+        std.slice.fill(mut b.x, 0.0)
+        copy(mut b.r, b.side)
+        let previous = std.f64.INFINITY
+        for round in 1u64..=12 {
+            l.solve_transposed(mut b.r)
+            let (change, size) = (0.0f64, 0.0f64)
+            for i in 0..n {
+                let v = relax * b.r[i]
+                b.x[i] += v
+                change = change.max(v.abs())
+                size = size.max(b.x[i].abs())
+            }
+            if change <= exact * size {
+                if round > USUAL { b.more += (round - USUAL).to_f64() }
+                b.have = b.more <= b.worth
+                return true
+            }
+            if !(change <= SLOW * previous) { break }
+            previous = change
+            // What is left of the side: `side - M x / c + J' x`.
+            for j in 0..n {
+                let sum = b.side[j] - b.mass[j] * b.x[j] / c
+                for e in l.model.starts[j]..l.model.starts[j + 1] { sum = std.f64.fma(jac[e], b.x[l.model.rows[e]], sum) }
+                b.r[j] = sum
+            }
+        }
+        // With factors of this very step, rounding is all that is left.
+        if try == 1 { return all_finite(b.x) }
+    }
+    false
+}
+
+/// The states without a rate were found from the constraints. So their weights go to the others and to the parameters. The rows
+/// of the identity in the matrix leave the weights of the others, plus what comes to them.
+fn Tape.back_settle(k: Tape, mut b: Back, mut l: Linear, ask: (move Ask, f64, [f64], mut [f64]) -> bool, q: Slopes, at: u64, pattern: Pattern, mut gradient: [f64]) -> bool {
+    copy(mut l.jac, q.jac[q.first_j(at)..q.last_j(at)])
+    b.have = false
+    if !l.factor_constraints(ask) { return false }
+    l.solve_transposed(mut b.state)
+    // Only the constraints count here.
+    for i in 0..k.n { b.r[i] = if b.mass[i] == 0.0 { b.state[i] } else { 0.0 } }
+    times_by_p(pattern, q.by_p[q.first_p(at)..], 1.0, b.r, mut gradient)
+    for i in 0..k.n { if b.mass[i] == 0.0 { b.state[i] = 0.0 } }
+    true
+}
+
+/// `slope` is the derivative by `h y'` at the start `s`, where `M y' = f`. Adds what follows for the state there. The slope of a state without a
+/// rate only served as a guess, and has no influence on where the step ends.
+fn Tape.back_slope(k: Tape, mut state: [f64], model: Pattern, q: Slopes, s: Note, h: f64, slope: [f64], pattern: Pattern, mut gradient: [f64]) {
+    let v = slope.to_vec()
+    for i in 0..k.n { v[i] = if k.mass[i] == 0.0 { 0.0 } else { v[i] / k.mass[i] } }
+    times_jac(model, q.jac[q.first_j(s.at)..], h, v, mut state)
+    times_by_p(pattern, q.by_p[q.first_p(s.at)..], h, v, mut gradient)
+}
+
+/// The differences before this step are those after the last one, brought to a step size `by` times as large.
+fn Back.rescale_back(mut b: Back, k: u64, by: f64, n: u64) {
+    let r = rescaling(k, by)
+    std.slice.fill(mut b.after, 0.0)
+    for i in 0..n { b.after[i] = b.before[i] }
+    for j in 1..=k { for m in 1..=k { for i in 0..n { b.after[j * n + i] = std.f64.fma(r[j * ROW + m], b.before[m * n + i], b.after[j * n + i]) } } }
+}
+
+/// Back through an event or a stop, which changed the state from `y` to `h(t, y, p)` at a time that may move with the state and the
+/// parameters. The rule is the transpose of that in `Instant`.
+fn Tape.back_through<P: Problem>(k: Tape, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, s: Note, mut state: [f64], mut gradient: [f64]) {
+    let n = k.n
+    // Nothing that comes later counts.
+    let counts = false
+    for v in state { counts = counts || v != 0.0 }
+    if !counts { return }
+    let at = k.around[3 * n * s.at..3 * n * (s.at + 1)]
+    let moves = k.moves[(1 + n + k.m) * s.at..(1 + n + k.m) * (s.at + 1)]
+    // What the number gains if the instant is later: it goes on with the rate before instead of that after.
+    let later = 0.0
+    for i in 0..n { later -= state[i] * at[2 * n + i] }
+    // Through the change of the state.
+    let more = Vec.filled(k.m, 0.0f64)
+    later += match s.what {
+        .Event(i) => back_event(mut p, ask, i, s.t, at[0..n], mut state, mut more)
+        .Stop(i) => back_stop(mut p, ask, i, s.t, at[0..n], mut state, mut more)
+        _ => 0.0
+    }
+    for i in 0..n { later += state[i] * at[n + i] }
+    for j in 0..k.m { gradient[j] += more[j] }
+    // The instant moves with the parameters, and that of an event with the state too.
+    if s.what is .Stop(_) {
+        for j in 0..k.m { gradient[j] += later * moves[1 + n + j] }
+    } else if later != 0.0 {
+        for i in 0..n { state[i] -= later / moves[0] * moves[1 + i] }
+        for j in 0..k.m { gradient[j] -= later / moves[0] * moves[1 + n + j] }
+    }
+}

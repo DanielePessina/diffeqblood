@@ -1,0 +1,345 @@
+/// The linear systems of implicit methods: `(c M - J) x = b`, with `J = df/dy`.
+namespace bde
+
+pub struct Linear {
+    n: u64
+    /// The pattern of the model, and of the matrix, which also has the whole diagonal.
+    model: Pattern
+    all: Pattern
+    /// Where the entries of the model's pattern and the diagonal are in `all`.
+    at: Vec<u64>
+    diagonal: Vec<u64>
+    /// Values in the order of the model's pattern. `mass` is empty when it is the identity.
+    jac: Vec<f64>
+    mass: Vec<f64>
+    /// The mass matrix is singular, so the problem is a DAE.
+    singular: bool
+    /// The equations without any derivative in them.
+    bare: Vec<bool>
+    w: Vec<f64>
+    plan: lu.Plan
+    factors: lu.Factors
+    /// Blocks that take as much work as a full matrix of this size go to a library, through `Ask.Dense`. `lu.NONE`: ours does all.
+    large: u64
+    /// `jac` holds a Jacobian made by differences, which helps to choose the steps for the next one.
+    differenced: bool
+    /// Empty until `factor_pair` needs them: the factors, and the imaginary part of the matrix.
+    pair: Vec<lu.Complex>
+    w_im: Vec<f64>
+    /// Columns that share no row have the same colour; `group` lists the columns by colour.
+    group: Vec<u64>
+    group_at: Vec<u64>
+    step: Vec<f64>
+    y: Vec<f64>
+    f: Vec<f64>
+    evals: u64
+    jacobians: u64
+    factorisations: u64
+}
+
+/// The pattern with the diagonal added, where the old entries went, and where the diagonal is.
+priv fn with_diagonal(n: u64, p: Pattern) -> (Pattern, Vec<u64>, Vec<u64>) {
+    let starts: Vec<u64> = [0]
+    let rows = Vec.with_capacity<u64>(p.rows.len() + n)
+    let at = Vec.with_capacity<u64>(p.rows.len())
+    let diagonal = Vec.with_capacity<u64>(n)
+    for j in 0..n {
+        // Copy the column, and note where its entries go.
+        let found = false
+        for k in p.starts[j]..p.starts[j + 1] {
+            if p.rows[k] == j {
+                found = true
+                diagonal.push(rows.len())
+            }
+            at.push(rows.len())
+            rows.push(p.rows[k])
+        }
+        // Add the diagonal entry if it was missing.
+        if !found {
+            diagonal.push(rows.len())
+            rows.push(j)
+        }
+        starts.push(rows.len())
+    }
+    (Pattern { starts, rows }, at, diagonal)
+}
+
+/// Colours the columns greedily, those with the most entries first: A. R. Curtis, M. J. D. Powell and
+/// J. K. Reid, IMA Journal of Applied Mathematics 13 (1974), 117. Returns `group` and `group_at`.
+priv fn colours(n: u64, p: Pattern) -> (Vec<u64>, Vec<u64>) {
+    // The same pattern by rows: which columns have an entry in each row.
+    let row_at = Vec.filled(n + 1, 0u64)
+    for r in p.rows { row_at[r + 1] += 1 }
+    for i in 0..n { row_at[i + 1] += row_at[i] }
+    let next = row_at.clone()
+    let cols = Vec.filled(p.rows.len(), 0u64)
+    let longest: u64 = 0
+    for j in 0..n {
+        longest = std.num.max(longest, p.starts[j + 1] - p.starts[j])
+        for k in p.starts[j]..p.starts[j + 1] {
+            cols[next[p.rows[k]]] = j
+            next[p.rows[k]] += 1
+        }
+    }
+    // Sort the columns by their number of entries.
+    let by_length = Vec.with_capacity<Vec<u64>>(longest + 1)
+    for _ in 0..=longest { by_length.push(Vec.new<u64>()) }
+    for j in 0..n { by_length[p.starts[j + 1] - p.starts[j]].push(j) }
+    let colour = Vec.filled(n, n)
+    let taken = Vec.filled(n + 1, n)
+    let count: u64 = 0
+    // Give each column the first colour that no column sharing a row with it has.
+    for back in 0..=longest {
+        for j in by_length[longest - back] {
+            for k in p.starts[j]..p.starts[j + 1] {
+                let r = p.rows[k]
+                for m in row_at[r]..row_at[r + 1] { taken[colour[cols[m]]] = j }
+            }
+            let c: u64 = 0
+            while taken[c] == j { c += 1 }
+            colour[j] = c
+            count = std.num.max(count, c + 1)
+        }
+    }
+    // List the columns, colour by colour.
+    let group_at = Vec.filled(count + 1, 0u64)
+    for c in colour { group_at[c + 1] += 1 }
+    for c in 0..count { group_at[c + 1] += group_at[c] }
+    next = group_at.clone()
+    let group = Vec.filled(n, 0u64)
+    for j in 0..n {
+        group[next[colour[j]]] = j
+        next[colour[j]] += 1
+    }
+    (group, group_at)
+}
+
+/// Studies the pattern of a model.
+pub fn Linear.new<P: Problem>(p: P) -> Linear {
+    let n = p.size()
+    let model = p.pattern()
+    let (all, at, diagonal) = with_diagonal(n, model)
+    // `ready` puts the real plan here.
+    let plan = lu.plan(0, [0], [], [])
+    let factors = lu.Factors.new(plan)
+    let l = Linear { n, model, all, at, diagonal, jac: [], mass: [], singular: false, bare: [], w: [], plan, factors, large: lu.NONE, differenced: false, pair: [], w_im: [], group: [], group_at: [], step: Vec.filled(n, 0.0f64), y: Vec.filled(n, 0.0f64), f: Vec.filled(n, 0.0f64), evals: 0, jacobians: 0, factorisations: 0 }
+    // The numbers that belong to this model.
+    l.renew(p)
+    l
+}
+
+/// Plans the LU, the first time: the order of elimination, and memory for the factors. The explicit methods never need this, and for a
+/// large full matrix it takes longer than their solve.
+fn Linear.ready(mut l: Linear) {
+    if l.w.len() == l.all.rows.len() { return }
+    l.plan = lu.plan(l.n, l.all.starts, l.all.rows, lu.best_order(l.n, l.all.starts, l.all.rows))
+    l.factors = lu.Factors.new(l.plan)
+    l.w = Vec.filled(l.all.rows.len(), 0.0f64)
+}
+
+/// Goes on to a model with the same pattern but other numbers, as if made for it. Keeps the plan.
+fn Linear.renew<P: Problem>(mut l: Linear, p: P) {
+    let nz = l.model.rows.len()
+    // Forget the old Jacobian, and ask for the mass matrix.
+    l.jac = Vec.filled(nz, 0.0f64)
+    l.differenced = false
+    l.mass = Vec.filled(nz, 0.0f64)
+    if !p.mass(mut l.mass) { l.mass = [] }
+    // Which equations have no derivative, and is this a DAE?
+    l.bare = Vec.filled(l.n, l.mass.len() > 0)
+    for e in 0..l.mass.len() { if l.mass[e] != 0.0 { l.bare[l.model.rows[e]] = false } }
+    l.singular = l.bare.contains(true)
+    if l.mass.len() > 0 && !l.singular { l.singular = !l.mass_inverts() }
+    l.factorisations = 0
+}
+
+/// Whether `M` can be inverted. The size of each equation does not matter.
+priv fn Linear.mass_inverts(mut l: Linear) -> bool {
+    // With `J = 0`.
+    if !l.factor(never, 1.0) { return false }
+    // Multiply a known vector by M, solve, and see whether it comes back.
+    let x = Vec.filled(l.n, 0.0f64)
+    for i in 0..l.n { x[i] = 1.0 + i.to_f64() / l.n.to_f64() }
+    let b = Vec.filled(l.n, 0.0f64)
+    l.mass_times(x, mut b)
+    l.solve(mut b)
+    for i in 0..l.n { if !((b[i] - x[i]).abs() < 1e-4) { return false } }
+    true
+}
+
+/// Brings `J` to `(t, y)`, where `fy = f(t, y)`. `o` says which size of a state matters.
+pub fn Linear.differentiate<P: Problem>(mut l: Linear, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64], fy: [f64], o: Options) {
+    l.jacobians += 1
+    // Take the Jacobian of the model, if it gives one.
+    if jacobian(mut p, ask, t, y, mut l.jac) {
+        l.differenced = false
+        return
+    }
+    // Otherwise use differences. The first time, find columns that can be done together.
+    let n = l.n
+    if l.group.len() == 0 {
+        let (group, group_at) = colours(n, l.model)
+        l.group = group
+        l.group_at = group_at
+    }
+    // Relative to the state, or to the size at which a state starts to matter.
+    let root = std.f64.EPSILON.sqrt()
+    for i in 0..n {
+        let matters = if o.rtol > 0.0 { o.floor(i) / o.rtol } else { 1.0 }
+        if matters == std.f64.INFINITY { matters = 0.0 }
+        let d = root * y[i].abs().max(matters)
+        l.step[i] = if d > 0.0 { d } else { root }
+    }
+    // The first time, a rough Jacobian to improve the steps with.
+    if !l.differenced { l.differences(mut p, ask, t, y, fy) }
+    l.differenced = true
+    // The terms of an equation can be much larger than their sum. A step has to be seen next to them:
+    // `f` collects their size, and the last Jacobian tells how large a step that takes.
+    for i in 0..n { l.f[i] = 0.0 }
+    for j in 0..n { for e in l.model.starts[j]..l.model.starts[j + 1] { l.f[l.model.rows[e]] += (l.jac[e] * y[j]).abs() } }
+    // Lengthen steps that would be lost in rounding.
+    for j in 0..n {
+        let need = std.f64.INFINITY
+        for e in l.model.starts[j]..l.model.starts[j + 1] {
+            if l.jac[e] != 0.0 { need = need.min(l.f[l.model.rows[e]] / l.jac[e].abs()) }
+        }
+        l.step[j] = l.step[j].max((root * need).min(1e4 * l.step[j]))
+    }
+    l.differences(mut p, ask, t, y, fy)
+}
+
+/// One difference for each colour, with the steps in `step`.
+priv fn Linear.differences<P: Problem>(mut l: Linear, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64], fy: [f64]) {
+    // The steps that are really taken, after rounding.
+    for i in 0..l.n {
+        l.y[i] = y[i]
+        l.step[i] = (y[i] + l.step[i]) - y[i]
+    }
+    // Change all states of one colour at once, and see how f changes.
+    for c in 0..l.group_at.len() - 1 {
+        for k in l.group_at[c]..l.group_at[c + 1] { l.y[l.group[k]] += l.step[l.group[k]] }
+        rhs(mut p, ask, t, l.y, mut l.f)
+        l.evals += 1
+        // Each change of f belongs to only one of these states.
+        for k in l.group_at[c]..l.group_at[c + 1] {
+            let j = l.group[k]
+            l.y[j] = y[j]
+            let by = 1.0 / l.step[j]
+            for e in l.model.starts[j]..l.model.starts[j + 1] {
+                let r = l.model.rows[e]
+                l.jac[e] = (l.f[r] - fy[r]) * by
+            }
+        }
+    }
+}
+
+/// A Jacobian by differences that takes more evaluations than this is worth keeping.
+priv const COSTLY: u64 = 10
+
+/// For how many steps the Jacobian may be kept. In a DAE, a constraint needs its exact derivative.
+fn Linear.keep(l: Linear, o: Options) -> u64 {
+    if l.singular { return 0 }
+    // One evaluation for each colour.
+    o.keep_jacobian ?? if l.differenced && l.group_at.len() > COSTLY + 1 { 50 } else { 0 }
+}
+
+/// Puts `c M - J` in `w`.
+priv fn Linear.fill(mut l: Linear, c: f64) {
+    // If the model has the whole diagonal, its entries are all there are, in the same order.
+    let same = l.jac.len() == l.w.len()
+    if !same { std.slice.fill(mut l.w, 0.0) }
+    // Without a mass matrix, M is the identity.
+    if l.mass.len() == 0 {
+        if same { for e in 0..l.w.len() { l.w[e] = -l.jac[e] } } else { for e in 0..l.at.len() { l.w[l.at[e]] = -l.jac[e] } }
+        for d in l.diagonal { l.w[d] += c }
+    } else {
+        for e in 0..l.at.len() { l.w[l.at[e]] = std.f64.fma(c, l.mass[e], -l.jac[e]) }
+    }
+}
+
+/// Factors `c M - J`. False if that matrix has no usable factors.
+pub fn Linear.factor(mut l: Linear, ask: (move Ask, f64, [f64], mut [f64]) -> bool, c: f64) -> bool {
+    l.factorisations += 1
+    l.ready()
+    l.fill(c)
+    l.factors.factor_with(l.plan, l.w, l.large, { what, block, out => ask(.Dense(what), 0.0, block, mut out) })
+}
+
+/// The diagonal of `M`. None if there is anything next to it.
+fn Linear.diagonal_mass(l: Linear) -> Option<Vec<f64>> {
+    if l.mass.len() == 0 { return .Some(Vec.filled(l.n, 1.0f64)) }
+    let d = Vec.filled(l.n, 0.0f64)
+    for j in 0..l.n {
+        for e in l.model.starts[j]..l.model.starts[j + 1] {
+            if l.mass[e] == 0.0 { continue }
+            if l.model.rows[e] != j { return .None }
+            d[j] = l.mass[e]
+        }
+    }
+    .Some(d)
+}
+
+/// For a DAE with a diagonal `M`: factors `-J`, but with the rows of the identity for the states that have a rate. So
+/// `solve` keeps those states, and finds the others from the constraints; `solve_transposed` does the reverse for weights.
+fn Linear.factor_constraints(mut l: Linear, ask: (move Ask, f64, [f64], mut [f64]) -> bool) -> bool {
+    l.factorisations += 1
+    l.ready()
+    std.slice.fill(mut l.w, 0.0)
+    for e in 0..l.at.len() { if l.bare[l.model.rows[e]] { l.w[l.at[e]] = -l.jac[e] } }
+    for i in 0..l.n { if !l.bare[i] { l.w[l.diagonal[i]] = 1.0 } }
+    l.factors.factor_with(l.plan, l.w, l.large, { what, block, out => ask(.Dense(what), 0.0, block, mut out) })
+}
+
+pub fn Linear.solve(mut l: Linear, mut b: [f64]) { l.factors.solve(l.plan, mut b) }
+
+/// With the transpose of the matrix.
+fn Linear.solve_transposed(mut l: Linear, mut b: [f64]) { l.factors.solve_transposed(l.plan, mut b) }
+
+/// For 8 or 16 right sides, side by side.
+fn Linear.solve_many(mut l: Linear, sides: u64, mut b: [f64]) { l.factors.solve_many(l.plan, sides, mut b) }
+
+/// Factors `(a + i b) M - J`, next to the real factors. It uses `w`, so for `residual` it must come before `factor`.
+pub fn Linear.factor_pair(mut l: Linear, a: f64, b: f64) -> bool {
+    l.ready()
+    // The first time, make room for the complex factors.
+    if l.pair.len() == 0 {
+        l.pair.push(lu.Complex.new(l.plan))
+        l.w_im = Vec.filled(l.w.len(), 0.0f64)
+    }
+    l.factorisations += 1
+    // The real part a M - J, then the imaginary part b M.
+    l.fill(a)
+    std.slice.fill(mut l.w_im, 0.0)
+    if l.mass.len() == 0 {
+        for d in l.diagonal { l.w_im[d] = b }
+    } else {
+        for e in 0..l.at.len() { l.w_im[l.at[e]] = b * l.mass[e] }
+    }
+    l.pair[0].factor(l.plan, l.w, l.w_im)
+}
+
+pub fn Linear.solve_pair(mut l: Linear, mut re: [f64], mut im: [f64]) { l.pair[0].solve(l.plan, mut re, mut im) }
+
+/// With the transpose of that matrix.
+fn Linear.solve_pair_transposed(mut l: Linear, mut re: [f64], mut im: [f64]) { l.pair[0].solve_transposed(l.plan, mut re, mut im) }
+
+/// `out = M x`.
+pub fn Linear.mass_times(l: Linear, x: [f64], mut out: [f64]) {
+    // Without a mass matrix, M is the identity.
+    if l.mass.len() == 0 {
+        for i in 0..l.n { out[i] = x[i] }
+        return
+    }
+    std.slice.fill(mut out, 0.0)
+    for j in 0..l.n { for e in l.model.starts[j]..l.model.starts[j + 1] { out[l.model.rows[e]] += l.mass[e] * x[j] } }
+}
+
+/// Puts `b - W x` in `out`. The factors have limited pivoting, so this has to be looked at.
+@overflow(wrap)
+pub fn Linear.residual(l: Linear, x: [f64], b: [f64], mut out: [f64]) {
+    for i in 0..l.n { out[i] = b[i] }
+    for j in 0..l.n {
+        let xj = x[j]
+        for e in l.all.starts[j]..l.all.starts[j + 1] { out[l.all.rows[e]] -= l.w[e] * xj }
+    }
+}

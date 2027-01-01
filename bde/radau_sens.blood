@@ -1,0 +1,271 @@
+/// Derivatives of Radau IIA, forward in columns and back over a tape. Both are those of the steps that were taken.
+///
+/// The stages solve `M sum_j C_ij z_j / h = f(y + z_i)`, with `C = 1/A`. So a small change `S` of `y` and of the parameters changes them by `Z`, where
+///
+///     L Z = J_i S + df/dp,    L = C x M / h - diag(J_1, J_2, J_3)
+///
+/// with `J_i` at stage `i`. If the three were equal, the change to the variables `w` of `radau.blood` would take `L` apart into a real and a complex
+/// system, those that the state uses. They are not quite equal, so each round solves with those factors, and corrects what they leave. The way back does
+/// the same with the transpose of `L`. A. Sandu and P. Miehe, Forward, Tangent Linear, and Adjoint Runge Kutta Methods in KPP-2.2 (2006).
+namespace bde
+
+/// `1/A`, by rows.
+fn one_over_a() -> Vec<f64> {
+    let c = Vec.filled(9, 0.0f64)
+    for i in 0u64..3 { for j in 0u64..3 { for a in 0u64..3 { for b in 0u64..3 { c[3 * i + j] += RADAU_T[3 * i + a] * RADAU_D[3 * a + b] * RADAU_TI[3 * b + j] } } } }
+    c
+}
+
+/// Rounds for the columns of one step.
+priv const TRIES: u64 = 10
+
+/// The columns at the three stages of a step.
+priv struct Trio {
+    /// `Z`: all columns at the first stage, then at the next. And those of the last good step, if there is one.
+    z: Vec<f64>
+    old: Vec<f64>
+    have_old: bool
+    /// J and df/dp at the start of the step and at the three stages, one after another.
+    jac: Vec<f64>
+    by_p: Vec<f64>
+    /// One over the error allowed in each number of the columns.
+    per: Vec<f64>
+    c: Vec<f64>
+    /// For one column: the right sides, and the same in the variables `w`.
+    side: Vec<f64>
+    parts: Vec<f64>
+    /// The last step needed new factors.
+    renewed: bool
+}
+
+/// Empty, if there are no columns.
+fn Trio.new(l: Linear, s: Sens) -> Trio {
+    let size = s.n * s.m
+    let some = if s.m > 0 { 1u64 } else { 0 }
+    let one = Vec.filled(3 * s.n * some, 0.0f64)
+    Trio { z: Vec.filled(3 * size, 0.0f64), old: Vec.filled(3 * size, 0.0f64), have_old: false, jac: Vec.filled(4 * l.jac.len() * some, 0.0f64), by_p: Vec.filled(4 * s.by_p.len(), 0.0f64), per: Vec.filled(size, 0.0f64), c: one_over_a(), side: one.clone(), parts: move one, renewed: false }
+}
+
+/// The solve starts here. `J` and df/dp at this state are ready.
+fn Trio.begin(mut x: Trio, l: Linear, s: Sens) {
+    copy(mut x.jac, l.jac)
+    copy(mut x.by_p, s.by_p)
+    x.have_old = false
+}
+
+/// The step was good. Its last stage is the start of the next one.
+fn Trio.next(mut x: Trio) {
+    if x.z.len() == 0 { return }
+    std.mem.swap(mut x.z, mut x.old)
+    x.have_old = true
+    let (nz, nzp) = (x.jac.len() / 4, x.by_p.len() / 4)
+    for e in 0..nz { x.jac[e] = x.jac[3 * nz + e] }
+    for e in 0..nzp { x.by_p[e] = x.by_p[3 * nzp + e] }
+}
+
+/// Solves the columns of a step whose stages `z` are known, and puts those of the new state behind it in `w.y1`. `by` is this step size divided by the
+/// last one, and `again` is as in `Stages.error`. The factors in `w` belong to this step size. Returns the largest error of a column, infinite if the
+/// step is too long for this. None: the model does not give its derivatives.
+fn Trio.step<P: Problem>(mut x: Trio, mut s: Sens, mut w: Stiff, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, h: f64, y: [f64], z: [f64], by: f64, again: bool) -> Option<f64> {
+    let (n, size) = (s.n, s.n * s.m)
+    let (nz, nzp) = (w.linear.jac.len(), s.by_p.len())
+    x.renewed = false
+    for i in 0u64..3 {
+        for j in 0..n { w.r[j] = y[j] + z[i * n + j] }
+        w.linear.jacobians += 1
+        let at = t + RADAU_AT[i] * h
+        if !jacobian(mut p, ask, at, w.r, mut x.jac[(i + 1) * nz..(i + 2) * nz]) || !s.along.by_parameters(mut p, ask, at, w.r, mut x.by_p[(i + 1) * nzp..(i + 2) * nzp]) { return .None }
+    }
+    // Start from the polynomial of the last step, as for the state.
+    for i in 0u64..3 {
+        if !x.have_old {
+            std.slice.fill(mut x.z, 0.0)
+            break
+        }
+        let c = weights(1.0 + by * RADAU_AT[i])
+        c[2] -= 1.0
+        sum_up(mut x.z[i * size..(i + 1) * size], w.zero[n..], x.old, c)
+    }
+    if !x.correct(mut s, mut w, h, y) {
+        // New factors, with the Jacobian in the middle of the step.
+        x.renewed = true
+        copy(mut w.linear.jac, x.jac[2 * nz..3 * nz])
+        if !factor_both(mut w, ask, h) || !x.correct(mut s, mut w, h, y) { return .Some(std.f64.INFINITY) }
+    }
+    for e in 0..size { w.y1[n + e] = y[n + e] + x.z[2 * size + e] }
+    .Some(x.error(s, mut w, h, y, again))
+}
+
+/// Rounds of correction for all columns, until what is left is small enough.
+priv fn Trio.correct(mut x: Trio, mut s: Sens, mut w: Stiff, h: f64, y: [f64]) -> bool {
+    let previous = 0.0f64
+    // How much of the error is left after a round, as a part of its correction.
+    let rest = 1.0f64
+    for round in 0..TRIES {
+        let most = 0.0f64
+        for j in 0..s.m {
+            most = larger(most, x.correct_one(s, mut w, h, y, j))
+        }
+        if !most.is_finite() { return false }
+        if round > 0 {
+            let rate = most / previous
+            // As good as rounding allows, or too slow.
+            if rate >= 0.5 { return most <= 1e-3 * s.enough }
+            rest = rate / (1.0 - rate)
+        }
+        if rest * most <= s.enough { return true }
+        previous = most
+    }
+    false
+}
+
+/// One round for column `j`. Returns the size of its correction.
+@overflow(wrap)
+priv fn Trio.correct_one(mut x: Trio, s: Sens, mut w: Stiff, h: f64, y: [f64], j: u64) -> f64 {
+    let (n, size) = (s.n, s.n * s.m)
+    let (nz, nzp) = (w.linear.jac.len(), s.by_p.len())
+    let first = j * n
+    // What each stage misses: `J_i (S + Z_i) + df/dp - M sum_j C_ij Z_j / h`.
+    for i in 0u64..3 {
+        let out = x.side.items.slice_mut(i * n, (i + 1) * n)
+        for k in 0..n { out[k] = -s.mass[k] / h * (x.c[3 * i] * x.z[first + k] + x.c[3 * i + 1] * x.z[size + first + k] + x.c[3 * i + 2] * x.z[2 * size + first + k]) }
+        for k in 0..n { w.b[k] = y[n + first + k] + x.z[i * size + first + k] }
+        add_jac_times(w.linear.model, x.jac[(i + 1) * nz..(i + 2) * nz], w.b[0..n], mut out)
+        add_column(s.pattern, x.by_p[(i + 1) * nzp..(i + 2) * nzp], j, mut out)
+    }
+    // Solve in the variables `w`, and come back.
+    for i in 0u64..3 { sum_up(mut x.parts[i * n..(i + 1) * n], w.zero[0..n], x.side, RADAU_TI[3 * i..3 * i + 3]) }
+    w.linear.solve(mut x.parts[0..n])
+    copy(mut w.r, x.parts[2 * n..3 * n])
+    w.linear.solve_pair(mut x.parts[n..2 * n], mut w.r)
+    copy(mut x.parts[2 * n..3 * n], w.r)
+    let sum = 0.0f64
+    for i in 0u64..3 {
+        sum_up(mut w.b, w.zero[0..n], x.parts, RADAU_T[3 * i..3 * i + 3])
+        for k in 0..n { x.z[i * size + first + k] += w.b[k] }
+        let one = rms(w.b, x.per[first..first + n])
+        sum += one * one
+    }
+    (sum / 3.0).sqrt()
+}
+
+/// The largest error of a column, estimated as that of the state in `Stages.error`, of which this is the derivative.
+priv fn Trio.error(mut x: Trio, s: Sens, mut w: Stiff, h: f64, y: [f64], again: bool) -> f64 {
+    let (n, size) = (s.n, s.n * s.m)
+    let most = 0.0f64
+    for j in 0..s.m {
+        let first = j * n
+        let one = 0.0f64
+        std.slice.fill(mut w.b, 0.0)
+        for round in 0u64..2 {
+            // The slope at the start, the second time with the column changed by the estimate.
+            std.slice.fill(mut w.r, 0.0)
+            for k in 0..n { w.b[k] += y[n + first + k] }
+            add_jac_times(w.linear.model, x.jac, w.b[0..n], mut w.r)
+            add_column(s.pattern, x.by_p, j, mut w.r)
+            for k in 0..n { w.b[k] = w.r[k] + s.mass[k] / h * (RADAU_E[0] * x.z[first + k] + RADAU_E[1] * x.z[size + first + k] + RADAU_E[2] * x.z[2 * size + first + k]) }
+            w.linear.solve(mut w.b)
+            one = rms(w.b, x.per[first..first + n])
+            if one < 1.0 || !again { break }
+        }
+        most = larger(most, one)
+    }
+    most
+}
+
+// Back.
+
+/// Notes a step from `t` to `t_new` that began at `y`, with `J` and df/dp at its stages `z`.
+fn Tape.radau_step<P: Problem>(mut k: Tape, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut w: Stiff, t: f64, t_new: f64, h: f64, y: [f64], z: [f64]) -> bool {
+    let n = w.linear.n
+    k.note_step(t_new, h, 0)
+    for i in 0u64..3 {
+        for j in 0..n { w.r[j] = y[j] + z[i * n + j] }
+        if !Tape.keep_slopes(mut k, mut p, ask, mut w.linear, t + RADAU_AT[i] * h, w.r) { return false }
+    }
+    true
+}
+
+/// `b.state` belongs to the time `t` in the step `s`: gives the stages `z` and the state at the start their shares, as in `collocation`. The state at the
+/// end is `y + z_3`.
+fn spread_radau(mut b: Back, s: Note, t: f64) {
+    let c = if t == s.t { [0.0f64, 0.0, 1.0] } else { weights(1.0 + (t - s.t) / s.h) }
+    for i in 0u64..3 { Back.give(mut b, i, c[i]) }
+    Back.give(mut b, 4, 1.0)
+}
+
+/// Back through a step. Takes the shares in `b.after`, and leaves in `b.state` the derivatives by the state at the start.
+@overflow(wrap)
+fn Tape.back_radau(k: Tape, mut b: Back, mut l: Linear, ask: (move Ask, f64, [f64], mut [f64]) -> bool, q: Slopes, s: Note, pattern: Pattern, exact: f64, mut gradient: [f64]) -> bool {
+    let n = k.n
+    let nz = l.jac.len()
+    let jac = q.jac[Slopes.first_j(q, s.at)..Slopes.last_j(q, s.at + 2)]
+    let x = Vec.filled(3 * n, 0.0f64)
+    if !k.solve_radau(mut b, mut l, ask, jac, s.h, exact, mut x) { return false }
+    copy(mut b.state, b.after[4 * n..5 * n])
+    for i in 0u64..3 {
+        times_jac(l.model, jac[i * nz..(i + 1) * nz], 1.0, x[i * n..(i + 1) * n], mut b.state)
+        times_by_p(pattern, q.by_p[Slopes.first_p(q, s.at + i)..], 1.0, x[i * n..(i + 1) * n], mut gradient)
+    }
+    std.slice.fill(mut b.after, 0.0)
+    true
+}
+
+/// Solves `L' x` = the shares of the stages. Factors of a later step help, as in `Back.solve`. If they are too slow, new ones come from the Jacobian at one
+/// of the stages, the middle one first.
+priv fn Tape.solve_radau(k: Tape, mut b: Back, mut l: Linear, ask: (move Ask, f64, [f64], mut [f64]) -> bool, jac: [f64], h: f64, exact: f64, mut x: [f64]) -> bool {
+    let nz = l.jac.len()
+    for try in 0u64..4 {
+        if try == 0 && (!b.have || (h / b.c - 1.0).abs() > DRIFT) { continue }
+        if try > 0 {
+            let i = [0u64, 1, 2, 0][try]
+            copy(mut l.jac, jac[i * nz..(i + 1) * nz])
+            b.have = l.factor_pair(RADAU_D[4] / h, RADAU_D[7] / h) && l.factor(ask, RADAU_D[0] / h)
+            if !b.have { continue }
+            b.c = h
+        }
+        if k.rounds_radau(mut b, mut l, jac, h, exact, if try == 0 { SLOW } else { 0.9 }, mut x) { return true }
+    }
+    false
+}
+
+/// Rounds of correction, each of which has to leave less than `slow` of the last one.
+@overflow(wrap)
+priv fn Tape.rounds_radau(k: Tape, mut b: Back, mut l: Linear, jac: [f64], h: f64, exact: f64, slow: f64, mut x: [f64]) -> bool {
+    let n = k.n
+    let nz = l.jac.len()
+    std.slice.fill(mut x, 0.0)
+    let side = b.after[0..3 * n].to_vec()
+    let parts = Vec.filled(3 * n, 0.0f64)
+    let zero = Vec.filled(n, 0.0f64)
+    let previous = std.f64.INFINITY
+    for _ in 0u64..200 {
+        // Into the variables `w`: with the transpose of `T`. The complex factors are for `a + i b`, and the transpose needs `a - i b`.
+        for i in 0u64..3 { sum_up(mut parts[i * n..(i + 1) * n], zero, side, [RADAU_T[i], RADAU_T[3 + i], RADAU_T[6 + i]]) }
+        l.solve_transposed(mut parts[0..n])
+        copy(mut b.r, parts[2 * n..3 * n])
+        for v in mut b.r { v = -v }
+        l.solve_pair_transposed(mut parts[n..2 * n], mut b.r)
+        for i in 0..n { parts[2 * n + i] = -b.r[i] }
+        let (change, size) = (0.0f64, 0.0f64)
+        for i in 0u64..3 {
+            sum_up(mut b.x, zero, parts, [RADAU_TI[i], RADAU_TI[3 + i], RADAU_TI[6 + i]])
+            for j in 0..n {
+                x[i * n + j] += b.x[j]
+                change = change.max(b.x[j].abs())
+                size = size.max(x[i * n + j].abs())
+            }
+        }
+        if change <= exact * size { return all_finite(x) }
+        // As good as rounding allows, or too slow.
+        if !(change <= slow * previous) { return change <= 100.0 * std.f64.EPSILON * size }
+        previous = change
+        // What is left: the shares minus `L' x`.
+        copy(mut side, b.after[0..3 * n])
+        for i in 0u64..3 {
+            for j in 0..n { side[i * n + j] -= b.mass[j] / h * (k.table.a[i] * x[j] + k.table.a[3 + i] * x[n + j] + k.table.a[6 + i] * x[2 * n + j]) }
+            times_jac(l.model, jac[i * nz..(i + 1) * nz], 1.0, x[i * n..(i + 1) * n], mut side[i * n..(i + 1) * n])
+        }
+    }
+    false
+}

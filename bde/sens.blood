@@ -1,0 +1,437 @@
+/// Forward sensitivities: how the solution depends on the parameters, solved next to it.
+///
+/// The column `s = dy/dp` of a parameter `p` follows `s' = J s + df/dp`, which has the Jacobian of the model. So for
+/// an implicit method all columns share one factorisation with each other and with the state. After each good step
+/// of the state, the same formula is solved for the columns, with the Jacobian at the new state: W. F. Feehery, J. E. Tolsma
+/// and P. I. Barton, Applied Numerical Mathematics 25 (1997), 41. Their error counts for the step size too: otherwise
+/// it can grow without limit where the state is quiet.
+///
+/// The columns come behind the state, in the same array. How they jump at events is explained in docs/sensitivities.md.
+namespace bde
+
+/// How many columns are side by side in `slopes` and `solve`.
+priv const SIDES: u64 = 8
+
+priv struct Sens {
+    n: u64
+    /// How many parameters.
+    m: u64
+    /// df/dp, sparse by columns.
+    pattern: Pattern
+    by_p: Vec<f64>
+    /// The diagonal of the mass matrix.
+    mass: Vec<f64>
+    /// A change in a parameter is measured in parts of this, its size.
+    size: Vec<f64>
+    /// Room for eight columns side by side, or sixteen if there are more than eight.
+    wide: Vec<f64>
+    /// What `correct` multiplies by `J`, also side by side, and `J` by rows.
+    turned: Vec<f64>
+    jac: ByRows
+    /// How much of the error a round of `correct` leaves. 1: not known yet for these factors.
+    rate: f64
+    /// `correct` may leave this part of the allowed error.
+    enough: f64
+    /// Of a recorded solve: one column for all parameters.
+    along: Along
+}
+
+/// For an array of `all` numbers: `n` states, and as many for each parameter. None: these do not fit the model.
+priv fn Sens.new<P: Problem>(p: P, move along: Along, move mass: Vec<f64>, n: u64, all: u64, enough: f64) -> Option<Sens> {
+    // No columns: no sensitivities were asked for.
+    if all == n { return .Some(Sens.none(n, enough)) }
+    let m = along.columns(p)
+    // There must be one column for each parameter.
+    if all != n * (m + 1) { return .None }
+    // Room for df/dp, and the size of each parameter.
+    let pattern = along.pattern(n, p.parameter_pattern())
+    let by_p = Vec.filled(pattern.rows.len(), 0.0f64)
+    let size = Vec.with_capacity<f64>(m)
+    for j in 0..m {
+        let v = if along.on { 1.0 } else { p.parameter(j).abs() }
+        size.push(if v > 0.0 && v.is_finite() { v } else { 1.0 })
+    }
+    let room = if m > SIDES { 2 * SIDES * n } else { SIDES * n }
+    .Some(Sens { n, m, pattern, by_p, mass, size, wide: Vec.filled(room, 0.0f64), turned: Vec.filled(room, 0.0f64), jac: ByRows.none(), rate: 1.0, enough, along })
+}
+
+fn Sens.none(n: u64, enough: f64) -> Sens { Sens { n, m: 0, pattern: Pattern { starts: [], rows: [] }, by_p: [], mass: [], size: [], wide: [], turned: [], jac: ByRows.none(), rate: 1.0, enough, along: Along.none() } }
+
+/// The start of every solve: `y` has `all` numbers, so are there columns, and can the model have derivatives? If not,
+/// this says why. They need a mass matrix that is diagonal, forward in columns or back over a tape. With a tape there can be one column, see `Tape.along`.
+fn Sens.ready<P: Problem>(p: P, l: Linear, tape: Tape, all: u64, enough: f64) -> Result<Sens, Status> {
+    let mass: Vec<f64> = []
+    if tape.on || all > l.n {
+        let .Some(diagonal) = l.diagonal_mass() else { return .Err(.NoSensitivities) }
+        mass = diagonal
+    }
+    let along = Along.none()
+    if tape.on && all > l.n {
+        along = Along.new(p, tape.along)
+        if tape.along.len() != p.parameters() { return .Err(.BadInput) }
+    }
+    let .Some(s) = Sens.new(p, move along, move mass, l.n, all, enough) else { return .Err(.BadInput) }
+    .Ok(s)
+}
+
+/// The solve starts from `y`, at first or after an event or a stop. Finds the columns of the states without a rate, and notes the start
+/// on the tape, with the slopes there if `slopes`. Leaves `J` and df/dp for the columns. Returns what is wrong, if anything.
+fn Sens.begin<P: Problem>(mut s: Sens, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut l: Linear, mut tape: Tape, slopes: bool, t: f64, mut y: [f64]) -> Option<Status> {
+    if !tape.start(mut p, ask, mut l, t, y, slopes) { return .Some(.NoSensitivities) }
+    if s.m == 0 { return .None }
+    if !s.differentiate(mut p, ask, mut l, t, y[0..s.n]) { return .Some(.NoSensitivities) }
+    if !s.settle(mut l, ask, mut y[s.n..]) || !all_finite(y[s.n..]) { return .Some(.NoDerivative) }
+    .None
+}
+
+/// The solve ended at `t` with `status`. If it `moved` the state of a DAE onto the constraints there, the derivatives follow. `track`
+/// knows whether they were lost on the way. Returns the status of the whole.
+fn Sens.finish<P: Problem>(mut s: Sens, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut l: Linear, mut tape: Tape, status: Status, moved: bool, mut track: Track, t: f64, mut y: [f64]) -> Status {
+    tape.end = t
+    if tape.full { return .TapeFull }
+    if (status != .Success && status != .Stopped) || (!tape.on && s.m == 0) { return status }
+    if track.lost || Track.spoiled(mut track, mut tape, t) || !all_finite(y[s.n..]) { return .NoDerivative }
+    if !moved || !l.singular { return status }
+    let good = if tape.on { tape.settled(mut p, ask, mut l, t, y) } else { s.differentiate(mut p, ask, mut l, t, y[0..s.n]) && s.settle(mut l, ask, mut y[s.n..]) }
+    if good { status } else { .NoDerivative }
+}
+
+/// Brings `J` and df/dp to `(t, y)`. False if the model does not give both: with a Jacobian made by differences, the
+/// columns of Robertson's problem had an error of 1e-4 at a tolerance of 1e-9.
+fn Sens.differentiate<P: Problem>(mut s: Sens, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut l: Linear, t: f64, y: [f64]) -> bool {
+    l.jacobians += 1
+    l.differenced = false
+    jacobian(mut p, ask, t, y, mut l.jac) && s.along.by_parameters(mut p, ask, t, y, mut s.by_p)
+}
+
+/// The slopes of all columns `at`: `J s + df/dp`. For a state without a rate it is what the constraint misses.
+/// Eight columns at a time, side by side in `wide`.
+@overflow(wrap)
+fn Sens.slopes(mut s: Sens, l: Linear, at: [f64], mut out: [f64]) {
+    let n = s.n
+    let first: u64 = 0
+    while first < s.m {
+        let count = std.num.min(s.m - first, 8)
+        std.slice.fill(mut s.wide, 0.0)
+        for k in 0..n {
+            let v = [0.0f64; 8]
+            for x in 0..count { v[x] = at[(first + x) * n + k] }
+            add_eight(l, k, v, mut s.wide)
+        }
+        s.add_parameters(first, count, SIDES)
+        for i in 0..n {
+            let by = if s.mass[i] != 0.0 { 1.0 / s.mass[i] } else { 1.0 }
+            let row = s.wide[8 * i..8 * i + 8]
+            for x in 0..count { out[(first + x) * n + i] = by * row[x] }
+        }
+        first += 8
+    }
+}
+
+/// Adds column `k` of `J`, times each of the eight numbers in `v`, to eight columns that are side by side.
+@inline @overflow(wrap)
+priv fn add_eight(l: Linear, k: u64, v: [f64; 8], mut wide: [f64]) {
+    let v0 = std.simd.f64x4.load_slice(v, 0)
+    let v1 = std.simd.f64x4.load_slice(v, 4)
+    for e in l.model.starts[k]..l.model.starts[k + 1] {
+        let by = std.simd.f64x4.splat(l.jac[e])
+        let at = 8 * l.model.rows[e]
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(by, v0, std.simd.f64x4.load_slice(wide, at)), mut wide, at)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(by, v1, std.simd.f64x4.load_slice(wide, at + 4)), mut wide, at + 4)
+    }
+}
+
+/// Adds df/dp to the `count` columns in `wide`, the parameters from `first` on. A row of `wide` has `sides` numbers.
+@overflow(wrap)
+priv fn Sens.add_parameters(mut s: Sens, first: u64, count: u64, sides: u64) {
+    for x in 0..count {
+        let j = first + x
+        for e in s.pattern.starts[j]..s.pattern.starts[j + 1] { s.wide[sides * s.pattern.rows[e] + x] += s.by_p[e] }
+    }
+}
+
+/// In a DAE: finds the states without a rate in all columns `at`, from the constraints. False if they do not give them.
+fn Sens.settle(mut s: Sens, mut l: Linear, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut at: [f64]) -> bool {
+    if !l.singular || s.m == 0 { return true }
+    if !l.factor_constraints(ask) { return false }
+    for j in 0..s.m {
+        // `-J s = df/dp` in the constraints.
+        let first = j * s.n
+        for i in 0..s.n { if s.mass[i] == 0.0 { at[first + i] = 0.0 } }
+        for e in s.pattern.starts[j]..s.pattern.starts[j + 1] { if s.mass[s.pattern.rows[e]] == 0.0 { at[first + s.pattern.rows[e]] += s.by_p[e] } }
+        l.solve(mut at[first..first + s.n])
+    }
+    true
+}
+
+/// The slopes of the columns at the start `t` of a step of about `h`. A constraint does not tell how fast its states go; for them
+/// the slope is a difference with a point close by. It only has to be good enough for the first prediction.
+fn Sens.start<P: Problem>(mut s: Sens, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, mut l: Linear, t: f64, h: f64, y: [f64], rate: [f64], mut out: [f64]) -> bool {
+    let n = s.n
+    s.slopes(l, y[n..], mut out)
+    if l.singular {
+        let d = 1e-3 * h
+        let near = y.to_vec()
+        for i in 0..n { near[i] += d * rate[i] }
+        for i in 0..out.len() { if s.mass[i % n] != 0.0 { near[n + i] += d * out[i] } }
+        if !s.differentiate(mut p, ask, mut l, t + d, near[0..n]) || !s.settle(mut l, ask, mut near[n..]) { return false }
+        for i in 0..out.len() { if s.mass[i % n] == 0.0 { out[i] = (near[n + i] - y[n + i]) / d } }
+    }
+    true
+}
+
+/// Adds `J x` to `out`.
+@overflow(wrap)
+fn add_jac_times(model: Pattern, jac: [f64], x: [f64], mut out: [f64]) {
+    for k in 0..x.len() {
+        let v = x[k]
+        if v == 0.0 { continue }
+        for e in model.starts[k]..model.starts[k + 1] { out[model.rows[e]] += jac[e] * v }
+    }
+}
+
+/// Adds column `j` of df/dp to `out`.
+@overflow(wrap)
+fn add_column(pattern: Pattern, by_p: [f64], j: u64, mut out: [f64]) { for e in pattern.starts[j]..pattern.starts[j + 1] { out[pattern.rows[e]] += by_p[e] } }
+
+/// Solves `(psi + corr) / c = J (guess + corr) + df/dp` for `corr`, in all columns. The factors in `l` may be those of
+/// an older `J` and another `c`: each round corrects the last one, as in Newton's method, and `relax` and `part` are
+/// as there. False if the factors are too old.
+fn Sens.correct(mut s: Sens, mut l: Linear, c: f64, relax: f64, part: f64, guess: [f64], psi: [f64], mut corr: [f64], per: [f64]) -> bool {
+    std.slice.fill(mut corr, 0.0)
+    if !s.along.on { s.jac.renew(l) }
+    let previous = 0.0f64
+    // An error in a constraint does not fade when steps get shorter: see how fast it goes in each step.
+    if l.singular { s.rate = 1.0 }
+    // Each round corrects all columns: sixteen at a time, and the last ones eight or four at once if they fit.
+    for round in 0u64..4 {
+        let size = 0.0f64
+        let j: u64 = 0
+        while j < s.m {
+            // With their number known, the compiler makes code for each.
+            let some = if s.along.on { s.correct_one(mut l, c, relax, guess, psi, mut corr, per) } else {
+                match s.m - j {
+                    left if left <= 4 => s.correct_some(mut l, 4, j, c, relax, guess, psi, mut corr, per)
+                    left if left <= 8 => s.correct_some(mut l, 8, j, c, relax, guess, psi, mut corr, per)
+                    _ => s.correct_some(mut l, 16, j, c, relax, guess, psi, mut corr, per)
+                }
+            }
+            size = larger(size, some)
+            j += 2 * SIDES
+        }
+        // How fast do the corrections shrink? Stop if too slowly.
+        if round > 0 {
+            s.rate = (0.3 * s.rate).max(size / previous)
+            if size > SLOW * previous { return size * part <= 1e-3 * s.enough }
+        }
+        // Small enough: done.
+        if size * s.rate.min(1.0) * part <= s.enough { return true }
+        previous = size
+    }
+    false
+}
+
+/// One round for the `sides` columns from `first` on, or as many as there are. In `wide` they are side by side. Returns the size
+/// of the largest correction.
+@inline(always) @overflow(wrap)
+priv fn Sens.correct_some(mut s: Sens, mut l: Linear, sides: u64, first: u64, c: f64, relax: f64, guess: [f64], psi: [f64], mut corr: [f64], per: [f64]) -> f64 {
+    let n = s.n
+    let count = std.num.min(sides, s.m - first)
+    let per_c = 1.0 / c
+    // J times the columns.
+    for x in 0..sides {
+        // Without a column, the first one again.
+        let at = (if x < count { first + x } else { first }) * n
+        let a = guess[at..at + n]
+        let done = corr[at..at + n]
+        for i in 0..n { s.turned[sides * i + x] = a[i] + done[i] }
+    }
+    s.jac.times_many(sides, s.turned, mut s.wide)
+    // Plus df/dp.
+    s.add_parameters(first, count, sides)
+    // Minus the other side of the equation.
+    for x in 0..count {
+        let at = (first + x) * n
+        let b = psi[at..at + n]
+        let done = corr[at..at + n]
+        for i in 0..n { s.wide[sides * i + x] -= per_c * s.mass[i] * (b[i] + done[i]) }
+    }
+    // Solve for the corrections of these columns.
+    Linear.solve_many(mut l, sides, mut s.wide[0..sides * n])
+    // Apply them, and find the largest.
+    let most = 0.0f64
+    for x in 0..count {
+        let at = (first + x) * n
+        for i in 0..n { s.turned[i] = relax * s.wide[sides * i + x] }
+        for i in 0..n { corr[at + i] += s.turned[i] }
+        most = larger(most, rms(s.turned[0..n], per[at..at + n]))
+    }
+    most
+}
+
+/// The same for the column of a recorded solve: eight at a time would only cost time.
+@overflow(wrap)
+priv fn Sens.correct_one(mut s: Sens, mut l: Linear, c: f64, relax: f64, guess: [f64], psi: [f64], mut corr: [f64], per: [f64]) -> f64 {
+    let n = s.n
+    for i in 0..n {
+        s.turned[i] = guess[i] + corr[i]
+        s.wide[i] = s.by_p[i] - s.mass[i] * (psi[i] + corr[i]) / c
+    }
+    add_jac_times(l.model, l.jac, s.turned[0..n], mut s.wide[0..n])
+    l.solve(mut s.wide[0..n])
+    for i in 0..n {
+        s.wide[i] *= relax
+        corr[i] += s.wide[i]
+    }
+    rms(s.wide[0..n], per)
+}
+
+/// Solves with the factors in `l`, for all columns at once.
+fn Sens.solve(mut s: Sens, mut l: Linear, mut columns: [f64]) {
+    if s.along.on {
+        l.solve(mut columns)
+        return
+    }
+    let n = s.n
+    let first: u64 = 0
+    while first < s.m {
+        let count = std.num.min(s.m - first, SIDES)
+        std.slice.fill(mut s.wide, 0.0)
+        for x in 0..count { for i in 0..n { s.wide[8 * i + x] = columns[(first + x) * n + i] } }
+        l.solve_many(SIDES, mut s.wide[0..SIDES * n])
+        for x in 0..count { for i in 0..n { columns[(first + x) * n + i] = s.wide[8 * i + x] } }
+        first += SIDES
+    }
+}
+
+/// One over the error allowed in each number of the columns `at`. The change that a parameter makes when it grows by
+/// its own size gets the tolerance of the state.
+fn Sens.allowed(s: Sens, at: [f64], o: Options, mut per: [f64]) {
+    let share = if s.along.on { SHARE } else { 1.0 }
+    for j in 0..s.m { for i in 0..s.n { per[j * s.n + i] = share / (o.floor(i) / s.size[j] + o.rtol * at[j * s.n + i].abs()) } }
+}
+
+/// The largest error of the state or a column, each measured by itself.
+fn worst(x: [f64], per: [f64], n: u64) -> f64 {
+    let most = rms(x[0..n], per[0..n])
+    let at = n
+    while at < x.len() {
+        most = larger(most, rms(x[at..at + n], per[at..at + n]))
+        at += n
+    }
+    most
+}
+
+/// How fast the state changes at an instant. Without a mass matrix that is f. Otherwise it takes a solve of its own, as in
+/// `Stiff.settle`: a constraint does not say how fast its states go, and the state may not fulfil it.
+priv struct Speeds { massed: bool, own: Vec<Stiff>, span: f64, rtol: f64, atol: f64, atols: Vec<f64>, along: Along }
+
+fn Speeds.new(massed: bool, span: f64, o: Options) -> Speeds { Speeds { massed, own: [], span, rtol: o.rtol, atol: o.atol, atols: o.atols.to_vec(), along: Along.none() } }
+
+fn Speeds.at<P: Problem>(mut r: Speeds, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, y: [f64]) -> Vec<f64> {
+    if !r.massed {
+        let f = Vec.filled(y.len(), 0.0f64)
+        rhs(mut p, ask, t, y, mut f)
+        return f
+    }
+    let near = y.to_vec()
+    if r.settle(mut p, ask, t, mut near) { r.own[0].ft.clone() } else { Vec.filled(y.len(), std.f64.NAN) }
+}
+
+/// Moves `y` onto the constraints of a DAE.
+priv fn Speeds.settle<P: Problem>(mut r: Speeds, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, mut y: [f64]) -> bool {
+    if r.own.len() == 0 { r.own.push(Stiff.new(p)) }
+    let o = Options { rtol: r.rtol, atol: r.atol, atols: r.atols }
+    r.own[0].settle(mut p, ask, t, r.span, mut y, o)
+}
+
+/// The same for a state inside a step, with its columns if there are any.
+fn Speeds.settle_inside<P: Problem>(mut r: Speeds, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, n: u64, mut y: [f64]) -> bool {
+    r.settle(mut p, ask, t, mut y[0..n]) && r.settle_columns(mut p, ask, t, n, mut y)
+}
+
+/// Only the columns: the `n` states are on the constraints already.
+fn Speeds.settle_columns<P: Problem>(mut r: Speeds, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, n: u64, mut y: [f64]) -> bool {
+    if y.len() == n { return true }
+    let l = r.own[0].linear.diagonal_mass() ?? []
+    let .Some(s) = Sens.new(p, r.along.clone(), move l, n, y.len(), NEWTON) else { return false }
+    s.differentiate(mut p, ask, mut r.own[0].linear, t, y[0..n]) && s.settle(mut r.own[0].linear, ask, mut y[n..])
+}
+
+/// What happens to the columns at an event or a stop at the time `t`, which itself moves with the parameters.
+///
+/// Around it, `answer` changes the state. If `shift` is the derivative of the time, a column is first moved along
+/// with the instant, `s + f shift`, then through the change of the state, and then back, `s - f shift`, now with the
+/// equations after it. So `f` is needed at `t` on both sides.
+priv struct Instant { n: u64, shift: Vec<f64>, f: Vec<f64> }
+
+/// Moves the columns along with event `i`. If the event function crosses zero with less than the slope `least`, the
+/// time of the event has no derivative that can be trusted, and the columns become NaN.
+fn Instant.of_event<P: Problem>(mut r: Speeds, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, i: u64, t: f64, n: u64, least: f64, mut y: [f64]) -> Instant {
+    let m = r.along.columns(p)
+    let k = Instant { n, shift: Vec.filled(m, 0.0f64), f: Vec.filled(n, 0.0f64) }
+    // f just before the event, and the derivatives of the event function.
+    k.f = Speeds.at(mut r, mut p, ask, t, y[0..n])
+    let all = r.along.room(p, 1 + n)
+    event_slope(mut p, ask, i, t, y[0..n], mut all)
+    let g = r.along.slopes(1 + n, move all)
+    // How fast the event function changes along the solution.
+    let along = g[0]
+    for k0 in 0..n { along += g[1 + k0] * k.f[k0] }
+    // How the time of the event moves with each parameter. If that is not known, the column of a recorded solve stays with the instant: on the way
+    // back, all derivatives become NaN.
+    for j in 0..m {
+        let sum = g[1 + n + j]
+        for k0 in 0..n { sum += g[1 + k0] * y[(j + 1) * n + k0] }
+        k.shift[j] = if along.abs() > least { -sum / along } else if r.along.on { 0.0 } else { std.f64.NAN }
+    }
+    // Move the columns along, then through the change of the state.
+    k.move_by(1.0, mut y)
+    let g = r.along.spread(k.shift, y[n..n * (m + 1)], n)
+    after_event(mut p, ask, i, t, behind(y[0..n], g.shifts), mut g.columns)
+    r.along.gather(g, n, mut y[n..n * (m + 1)])
+    k
+}
+
+/// The same for the next answer to a stop.
+fn Instant.of_stop<P: Problem>(mut r: Speeds, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, n: u64, mut y: [f64]) -> Instant {
+    let m = r.along.columns(p)
+    let k = Instant { n, shift: Vec.filled(m, 0.0f64), f: Vec.filled(n, 0.0f64) }
+    // How the time of the stop moves with each parameter.
+    let all = r.along.room(p, 0)
+    stop_slope(mut p, ask, t, y[0..n], mut all)
+    k.shift = r.along.slopes(0, move all)
+    if k.moves() { k.f = Speeds.at(mut r, mut p, ask, t, y[0..n]) }
+    // Move the columns along, then through the change of the state.
+    k.move_by(1.0, mut y)
+    let g = r.along.spread(k.shift, y[n..n * (m + 1)], n)
+    after_stop(mut p, ask, t, behind(y[0..n], g.shifts), mut g.columns)
+    r.along.gather(g, n, mut y[n..n * (m + 1)])
+    k
+}
+
+/// After the answer: moves the columns back.
+fn Instant.done<P: Problem>(mut k: Instant, mut r: Speeds, mut p: P, ask: (move Ask, f64, [f64], mut [f64]) -> bool, t: f64, mut y: [f64]) {
+    if !k.moves() { return }
+    k.f = Speeds.at(mut r, mut p, ask, t, y[0..k.n])
+    k.move_by(-1.0, mut y)
+}
+
+/// The state with the shifts behind it.
+priv fn behind(y: [f64], shift: [f64]) -> Vec<f64> {
+    let v = y.to_vec()
+    for x in shift { v.push(x) }
+    v
+}
+
+fn Instant.moves(k: Instant) -> bool {
+    for v in k.shift { if v != 0.0 { return true } }
+    false
+}
+
+priv fn Instant.move_by(k: Instant, way: f64, mut y: [f64]) {
+    for j in 0..k.shift.len() {
+        if k.shift[j] == 0.0 { continue }
+        for i in 0..k.n { y[(j + 1) * k.n + i] += way * k.shift[j] * k.f[i] }
+    }
+}
