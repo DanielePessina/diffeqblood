@@ -174,7 +174,6 @@ def measure(name):
     solve, numbers = make()
     kept = OUT / (name.replace(" ", "_").replace(":", "") + ".npy")
     if not kept.exists():
-        OUT.mkdir(parents=True, exist_ok=True)
         np.save(kept, numbers(solve(TIGHT)))
     result = solve(rtol)
     off = np.abs(numbers(result) - np.load(kept)) / (1 + np.abs(np.load(kept)))
@@ -192,6 +191,7 @@ def main():
     if options.one:
         return print(json.dumps(measure(options.one)))
     packages = dict(p.split("=", 1) for p in options.packages)
+    OUT.mkdir(parents=True, exist_ok=True)
     rows = {}
     print(f"{'':32}" + "".join(f"{p:>22}" for p in packages))
     for name in [*CASES, *FIRST]:
