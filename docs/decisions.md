@@ -2,6 +2,16 @@
 
 What was decided about the design and the public names, newest first. *Open*: may still change.
 
+## 1 January 2027: gradients of fits, reading a model, and C models
+
+From diffeqrust, whose trials these are; only Python changes. Its decisions have all numbers.
+
+| Decision | | Why |
+|---|---|---|
+| `value_and_gradient` with columns makes no Jacobian, and the `Simulator` works with the rows that exist | | with many experiments nearly all of both was empty. There, the gradient of 1,600 experiments takes 46 instead of 354 ms |
+| A single number on the tape is one entry of one list | | a model written with Python loops is read in 330 instead of 545 ms there |
+| C models are compiled with `-fno-math-errno`, and `-lm` comes behind the source | | on Linux, loops with `exp` and `sqrt` are 2.4 to 8 times as fast there. Not tried with this library on Linux |
+
 ## 1 January 2027: level with diffeqrust
 
 The code of diffeqrust has been tuned. It is copied here, and this package is not tuned by itself. Times on an M1 Pro, the best of two or three rounds in turns, with the same errors.
